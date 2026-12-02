@@ -747,12 +747,15 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
 (defvar-local reddigg-ui--hide-seen nil)
 
 (defun reddigg-ui--list-path (sub sort scope after)
-  ;; The sort is a path segment (`/r/x/top.json'): reddit ignores a
-  ;; `sort=' query parameter on the bare `.json' listing.  `/hot.json' is
-  ;; refused (403) by old.reddit, so hot is the bare listing.
+  ;; old.reddit is picky through the bridge: top and controversial work
+  ;; as a path segment (`/r/x/top.json'; a `sort=top' query is ignored
+  ;; and gives hot), while hot, new and rising as segments answer 403
+  ;; and want the bare listing, new/rising with `sort=' in the query.
   (concat (if (eq sub :front) "" (format "/r/%s" sub))
-          (if (eq sort 'hot) (if (eq sub :front) "/" "") (format "/%s" sort))
+          (if (memq sort '(top controversial)) (format "/%s" sort)
+            (if (eq sub :front) "/" ""))
           ".json?raw_json=1&limit=" (number-to-string reddigg-ui-limit)
+          (unless (memq sort '(hot top controversial)) (format "&sort=%s" sort))
           (when (memq sort '(top controversial)) (format "&t=%s" scope))
           (when after (concat "&after=" after))))
 
