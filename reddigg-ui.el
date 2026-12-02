@@ -20,6 +20,10 @@
 ;;   post      the post with its image, then the comment tree with TAB
 ;;             folding and working "more replies"; it takes the WHOLE
 ;;             FRAME while you read it and n/p walk the listing's posts
+;;   image     the full-frame viewer: fit to the window, n/p through the
+;;             gallery and then the listing's pictures, zoom, gifs
+;;   peek      a side pane with the image of the row at point, opened
+;;             with i and following the listing as it moves
 ;;
 ;; The transport is reddigg.el's server chain (`reddigg-server-url', the
 ;; token file, the userscript in a logged-in tab); requests are async so
@@ -27,12 +31,19 @@
 ;; from reddit's CDN (the signed preview URLs work without the tab, no
 ;; server action needed) and are cached on disk.
 ;;
-;; Keys -- n/p next/previous row (t/c stay xah's line motion), RET open,
-;; q or l back, g reload, h home, v play the video in mpv, o browser,
-;; w copy the reddit link, i show the post's image, ? keys.  Listing:
-;; s sort, T scope, > more posts, H hide seen.  Post: TAB folds a
-;; comment thread, S-TAB unfolds/refolds all, RET loads "+N more
-;; replies" or follows a link, n/p walk the posts of the listing.
+;; Keys -- n/p next/previous row (with the pane open: the next row that
+;; has a picture; t/c stay xah's line motion), RET open, q or l back
+;; (closes the pane first), g reload, h home, v play the video in mpv,
+;; o browser, w copy the reddit link, i peek the image, I view it, ?
+;; keys.  Listing: s sort, T scope, > more posts, H hide seen.  Post:
+;; TAB folds a comment thread, S-TAB unfolds/refolds all, [ ] walk a
+;; gallery, RET views the image at point, loads "+N more replies" or
+;; follows a link, n/p walk the posts of the listing.  I views the
+;; picture at point from anywhere (an image cell, an image URL in a
+;; comment, a row); Viewer: arrows image, f fit or natural size (natural
+;; fetches the original), +/- zoom, 0 reset, c/t/h/n pan, g gif
+;; play/pause, o browser, w copy, v mpv, q puts the frame back.  Mouse:
+;; click a row, a thumbnail, a link or a header hint.
 ;;
 ;; Read state: opened posts and every comment shown are written to
 ;; `reddigg-ui-seen-file'; seen posts are dimmed in listings (H hides
@@ -42,7 +53,8 @@
 ;; Not here yet (see the notes file): voting, replying, editing,
 ;; submitting, search, user pages, saved, inbox.  Row thumbnails are
 ;; still images even for gifs (an animated strip of forty gifs is a
-;; redisplay cost nobody wants); the gif animates in the post.
+;; redisplay cost nobody wants); the gif animates in the post, the pane
+;; and the viewer.
 
 ;;; Code:
 
@@ -54,6 +66,8 @@
 (require 'url)
 (require 'goto-addr)
 (require 'text-property-search)
+;; For `image-scroll-*' (pixel panning) and `image-animate'.
+(require 'image-mode)
 
 (declare-function reddigg--normalize-thing "reddigg")
 (declare-function reddigg--nest-things "reddigg")
@@ -100,8 +114,11 @@
   "Pixels between a row's thumbnail and its text."
   :type 'integer)
 
-(defcustom reddigg-ui-image-width 640
-  "Maximum pixel width of the post page's image."
+(defcustom reddigg-ui-image-width 1080
+  "Largest preview resolution fetched for a post's image.
+Reddit serves 108, 216, 320, 640, 960 and 1080 wide previews beside the
+original: the original of a phone photo is several megabytes and ten
+times the screen, so it is only used when there is no preview at all."
   :type 'integer)
 
 (defcustom reddigg-ui-icon-size 20
@@ -276,12 +293,35 @@ Call OK with the result, or FAIL with a message string."
 Never signals: a file Emacs cannot decode (a truncated download, an HTML
 error page) gives nil, not an error out of a process filter."
   (condition-case nil
-      (let ((img (apply #'create-image file nil nil props)))
-        (when (and img (image-multi-frame-p img))
-          ;; GIFs animate where they are shown, from the first frame.
-          (image-animate img nil t))
+      ;; Decode here, not during redisplay, and with headroom over
+      ;; `max-image-size': a 4000x6000 original is more than ten screens
+      ;; tall, and scaling it twice (Emacs' own clamp, then our
+      ;; :max-width) came back as a 30x30 picture.
+      (let ((max-image-size (max max-image-size 100.0))
+            ;; Decode against a graphical frame: measuring on a text
+            ;; frame reports the natural size and caches it, and the
+            ;; picture is then shown unscaled.
+            (frame (or (seq-find #'display-graphic-p (frame-list))
+                       (selected-frame)))
+            (img (apply #'create-image file nil nil props)))
+        (when img (image-size img t frame))
         img)
     (error nil)))
+
+(defun reddigg-ui--animate (img pos)
+  "Animate IMG from its first frame, if it has frames, shown at POS.
+POS makes the animation stop by itself once it is no longer the image
+at that position.  GIFs are worth this in a post or the viewer, not in
+a listing of forty thumbnails."
+  (when (and (consp img) (image-multi-frame-p img))
+    (image-animate img nil t pos))
+  img)
+
+(defun reddigg-ui--stop-animation (img)
+  "Stop IMG's animation."
+  (when (consp img)
+    (when-let* ((timer (image-animate-timer img)))
+      (cancel-timer timer))))
 
 ;; Fetches are queued: a listing asks for forty thumbnails at once, and
 ;; forty simultaneous TLS handshakes, filters and image decodes inside
@@ -352,33 +392,86 @@ process filter, and may not signal."
             (error nil)))
     (unless buf (funcall finish nil))))
 
+(defvar reddigg-ui--inflight (make-hash-table :test 'equal)
+  "URL -> t while its download is queued or running.")
+
+(defvar reddigg-ui--waiters (make-hash-table :test 'equal)
+  "URL -> thunks to run with the download's success, oldest last.")
+
+(defun reddigg-ui--ensure-file (url then &optional jump)
+  "Make URL's bytes exist on disk, then call THEN with success.
+One download per URL: a caller arriving while it runs waits for the same
+bytes instead of starting a second request.  JUMP puts this download at
+the head of the queue, for the picture someone is looking at right now
+instead of the forty thumbnails a listing already asked for."
+  (let ((file (reddigg-ui--image-file url)))
+    (cond
+     ((file-readable-p file) (funcall then t))
+     ((gethash url reddigg-ui--inflight)
+      (push then (gethash url reddigg-ui--waiters)))
+     (t
+      (puthash url t reddigg-ui--inflight)
+      (push then (gethash url reddigg-ui--waiters))
+      ;; The queue runs oldest first (`--fetch-pump' takes from its
+      ;; tail), so appending here is what jumping it means.
+      (let ((job (lambda ()
+                   (reddigg-ui--download
+                    url file
+                    (lambda (ok)
+                      (remhash url reddigg-ui--inflight)
+                      (let ((waiters (nreverse (gethash url reddigg-ui--waiters))))
+                        (remhash url reddigg-ui--waiters)
+                        (dolist (w waiters)
+                          (condition-case nil (funcall w ok) (error nil)))))))))
+        (if jump
+            (setq reddigg-ui--fetch-queue (append reddigg-ui--fetch-queue (list job)))
+          (push job reddigg-ui--fetch-queue)))
+      (reddigg-ui--fetch-pump)))))
+
 (defun reddigg-ui--fetch-image (url cb &rest props)
   "Get URL's image made with PROPS and call CB with it, or with nil.
 Images already on disk are not fetched again.  CB never runs inside a
 process filter and a signal in it is swallowed."
+  (reddigg-ui--load-image url cb t props))
+
+(defun reddigg-ui--load-image (url cb cache props &optional jump)
+  "Fetch URL, decode it with PROPS, call CB with the image.
+CACHE decides whether the decoded image goes into
+`reddigg-ui--image-mem' (an original is ten times a preview and the
+viewer wants one of them alive, so those are decoded again from the
+disk cache instead); PROPS are the `create-image' keywords the call
+needs (nil for the picture's own pixels).  JUMP skips ahead in the
+download queue."
   (let* ((key (cons url props))
          (file (reddigg-ui--image-file url))
          (deliver (lambda (img)
                     (condition-case err (funcall cb img)
                       (error (message "reddigg: image callback: %s"
-                                      (error-message-string err)))))))
+                                      (error-message-string err))))))
+         (keep (lambda (img)
+                 (when (and cache img) (puthash key img reddigg-ui--image-mem))
+                 img)))
     (cond
-     ((gethash key reddigg-ui--image-mem)
+     ((and cache (gethash key reddigg-ui--image-mem))
       (funcall deliver (gethash key reddigg-ui--image-mem)))
      ((file-readable-p file)
-      (let ((img (apply #'reddigg-ui--make-image file props)))
-        (when img (puthash key img reddigg-ui--image-mem))
-        (funcall deliver img)))
+      (funcall deliver (funcall keep (apply #'reddigg-ui--make-image
+                                             file props))))
      (t
-      (push (lambda ()
-              (reddigg-ui--download
-               url file
-               (lambda (ok)
-                 (let ((img (and ok (apply #'reddigg-ui--make-image file props))))
-                   (when img (puthash key img reddigg-ui--image-mem))
-                   (funcall deliver img)))))
-            reddigg-ui--fetch-queue)
-      (reddigg-ui--fetch-pump)))))
+      (reddigg-ui--ensure-file
+       url
+       (lambda (ok)
+         (funcall deliver (funcall keep (and ok (apply #'reddigg-ui--make-image
+                                                        file props)))))
+       jump)))))
+
+(defun reddigg-ui--prefetch (url)
+  "Download URL's bytes for later, without decoding them.
+Cheap and idempotent: nothing happens for an image already on disk or
+one that is already downloading, so callers may ask freely."
+  (when (and (stringp url)
+             (not (file-readable-p (reddigg-ui--image-file url))))
+    (reddigg-ui--ensure-file url #'ignore)))
 
 ;; Show it.  The cell is one character whose display is a placeholder
 ;; space of the cell's size until the image arrives; the image then takes
@@ -406,10 +499,11 @@ Return a plist (:beg :gap :id) of markers and this cell's identity."
                                (if w (window-frame w) (selected-frame)))))
     (error 0)))
 
-(defun reddigg-ui--show-image-in-cell (cell url column &rest props)
+(defun reddigg-ui--show-image-in-cell (cell url column animate &rest props)
   "Put URL's image in CELL, the cell plus gap ending at COLUMN pixels.
-Does nothing when the row was redrawn meanwhile (the cell is found by
-its own identity, not by position)."
+When ANIMATE, a gif starts playing there.  Does nothing when the row
+was redrawn meanwhile (the cell is found by its own identity, not by
+position)."
   (apply #'reddigg-ui--fetch-image
    url
    (lambda (img)
@@ -424,6 +518,8 @@ its own identity, not by position)."
              ;; The image takes the placeholder's place, and the gap shrinks
              ;; or grows so the text keeps its column.
              (put-text-property beg (1+ beg) 'display img)
+             (when animate
+               (reddigg-ui--animate img (marker-position beg)))
              (when (and gap (< gap (point-max)))
                (put-text-property
                 gap (1+ gap) 'display
@@ -438,10 +534,39 @@ its own identity, not by position)."
                                        reddigg-ui-thumb-height
                                        reddigg-ui-thumb-gap)))
     (when url
-      (reddigg-ui--show-image-in-cell cell url (reddigg-ui--text-column)
+      (reddigg-ui--show-image-in-cell cell url (reddigg-ui--text-column) nil
                                       :max-width reddigg-ui-thumb-width
                                       :max-height reddigg-ui-thumb-height))
     cell))
+
+(defun reddigg-ui--gallery-urls (post)
+  "Gallery image URLs of POST, using a preview resolution when there is one.
+`reddigg--gallery-urls' builds the full-size i.redd.it link; reddit's
+preview of the same id is a fraction of the bytes and still wider than
+any window, and an animated item still gets its gif."
+  (let ((meta (gethash "media_metadata" post))
+        (gallery (gethash "gallery_data" post)))
+    (if (not (and (hash-table-p meta) (hash-table-p gallery)))
+        (reddigg--gallery-urls post)
+      (delq nil
+            (mapcar
+             (lambda (item)
+               (let* ((id (gethash "media_id" item))
+                      (info (and id (gethash id meta)))
+                      (res (and (hash-table-p info)
+                                (reddigg-ui--list (gethash "p" info))))
+                      (pick (or (car (last (seq-filter
+                                            (lambda (r)
+                                              (<= (or (gethash "x" r) 0)
+                                                  reddigg-ui-image-width))
+                                            res)))
+                                (car (last res)))))
+                 (or (and (equal (gethash "e" info) "AnimatedImage")
+                          (reddigg-ui--get-in info "s" "gif"))
+                     (and pick (gethash "u" pick))
+                     (reddigg-ui--get-in info "s" "u")
+                     (and pick (gethash "u" pick)))))
+             (reddigg-ui--list (gethash "items" gallery)))))))
 
 (defun reddigg-ui--thumb-spec (post)
   "Return (URL WIDTH HEIGHT) for POST's row thumbnail, or nil."
@@ -455,7 +580,7 @@ its own identity, not by position)."
       (cond
        (pick (list (gethash "url" pick) (gethash "width" pick) (gethash "height" pick)))
        ((eq (gethash "is_gallery" post) t)
-        (when-let* ((url (car (reddigg--gallery-urls post))))
+        (when-let* ((url (car (reddigg-ui--gallery-urls post))))
           (list url reddigg-ui-thumb-width reddigg-ui-thumb-height)))))))
 
 ;;;; text formatting
@@ -493,36 +618,63 @@ its own identity, not by position)."
 (defvar-local reddigg-ui--new-ids nil "Ids collected while rendering, marked seen at the end.")
 (defvar-local reddigg-ui--path nil "Reddit permalink this post page shows.")
 (defvar-local reddigg-ui--prior nil "Non-nil when the post was seen before this visit.")
+(defvar-local reddigg-ui--gal-urls nil "Images of the post on this page.")
+(defvar-local reddigg-ui--gal-index 0 "Which of them is shown.")
+(defvar-local reddigg-ui--gal-cell nil "The cell showing it.")
+(defvar-local reddigg-ui--gal-counter nil "Marker at the counter line's text.")
+
 
 ;;;; modes and keys
 ;;
 ;; n/p step rows (elfeed's letters); t/c stay xah-fly's next/previous
 ;; line, so text still moves the way it does everywhere else.
 
-(defvar reddigg-ui-mode-map
-  (let ((m (make-sparse-keymap)))
-    (define-key m "n" #'reddigg-ui-next)
-    (define-key m "p" #'reddigg-ui-prev)
-    (define-key m "q" #'reddigg-ui-back)
-    (define-key m "l" #'reddigg-ui-back)
-    (define-key m (kbd "DEL") #'reddigg-ui-back)
-    (define-key m (kbd "<delete>") #'reddigg-ui-back)
-    (define-key m "g" #'reddigg-ui-reload)
-    (define-key m "h" #'reddigg-ui-home)
-    (define-key m "v" #'reddigg-ui-play)
-    (define-key m "o" #'reddigg-ui-browse)
-    (define-key m "w" #'reddigg-ui-copy-link)
-    (define-key m "i" #'reddigg-ui-view-post-image)
-    (define-key m "?" #'describe-mode)
-    m)
+;; The maps are `defvar'd empty and filled by the `define-key' calls
+;; below: a reload then rebinds keys in the existing map objects.  (A
+;; `let'-built map in a `defvar' would keep its first contents forever,
+;; since `defvar' does not re-evaluate a bound variable, while the modes'
+;; child maps hold on to the parent they were given the first time.)
+
+(defvar reddigg-ui-mode-map (make-sparse-keymap)
   "Keys shared by the reddigg pages.")
+
+(define-key reddigg-ui-mode-map "n" #'reddigg-ui-next)
+(define-key reddigg-ui-mode-map "p" #'reddigg-ui-prev)
+(define-key reddigg-ui-mode-map "q" #'reddigg-ui-back)
+(define-key reddigg-ui-mode-map "l" #'reddigg-ui-back)
+(define-key reddigg-ui-mode-map (kbd "DEL") #'reddigg-ui-back)
+(define-key reddigg-ui-mode-map (kbd "<delete>") #'reddigg-ui-back)
+(define-key reddigg-ui-mode-map "g" #'reddigg-ui-reload)
+(define-key reddigg-ui-mode-map "h" #'reddigg-ui-home)
+(define-key reddigg-ui-mode-map "v" #'reddigg-ui-play)
+(define-key reddigg-ui-mode-map "o" #'reddigg-ui-browse)
+(define-key reddigg-ui-mode-map "w" #'reddigg-ui-copy-link)
+(define-key reddigg-ui-mode-map "i" #'reddigg-ui-peek-image)
+(define-key reddigg-ui-mode-map "I" #'reddigg-ui-view-image)
+(define-key reddigg-ui-mode-map (kbd "<mouse-1>") #'reddigg-ui--mouse-open)
+(define-key reddigg-ui-mode-map "?" #'describe-mode)
+
+(defun reddigg-ui--hint (label &optional command)
+  "LABEL for the header line, clickable when COMMAND is given."
+  (let ((s (propertize label 'face 'reddigg-ui-header-dim 'mouse-face 'highlight)))
+    (if (not command) s
+      (let ((m (make-sparse-keymap)))
+        (define-key m [header-line mouse-1] command)
+        (add-text-properties 0 (length s) (list 'local-map m) s)
+        s))))
+
+(defun reddigg-ui--hints (&rest pairs)
+  "Join LABEL, COMMAND pairs into one header line string."
+  (mapconcat (lambda (p) (reddigg-ui--hint (car p) (cdr p))) pairs " · "))
 
 (defun reddigg-ui--header (left &optional right)
   "Header line text: LEFT, then RIGHT pinned to the right edge."
   (concat " " (propertize left 'face 'reddigg-ui-header)
           (when right
             (concat (propertize " " 'display '(space :align-to (- right 2)))
-                    (propertize right 'face 'reddigg-ui-header-dim)))))
+                    (if (text-property-not-all 0 (length right) 'face nil right)
+                        right
+                      (propertize right 'face 'reddigg-ui-header-dim))))))
 
 (define-derived-mode reddigg-ui-mode special-mode "reddigg"
   "Base mode of the reddigg pages."
@@ -534,7 +686,8 @@ its own identity, not by position)."
 (define-derived-mode reddigg-ui-home-mode reddigg-ui-mode "reddigg-home"
   "Account subscriptions.")
 (define-derived-mode reddigg-ui-list-mode reddigg-ui-mode "reddigg-list"
-  "A sub's posts.")
+  "A sub's posts."
+  (add-hook 'post-command-hook #'reddigg-ui--peek-follow-command nil t))
 (define-derived-mode reddigg-ui-post-mode reddigg-ui-mode "reddigg-post"
   "A post with its comments."
   (goto-address-mode 1))
@@ -551,6 +704,43 @@ its own identity, not by position)."
 (define-key reddigg-ui-post-mode-map (kbd "TAB") #'reddigg-ui-fold)
 (define-key reddigg-ui-post-mode-map (kbd "<tab>") #'reddigg-ui-fold)
 (define-key reddigg-ui-post-mode-map (kbd "<backtab>") #'reddigg-ui-fold-all)
+(define-key reddigg-ui-post-mode-map "[" #'reddigg-ui-gallery-prev)
+(define-key reddigg-ui-post-mode-map "]" #'reddigg-ui-gallery-next)
+(define-key reddigg-ui-post-mode-map (kbd "<mouse-1>") #'reddigg-ui--mouse-open)
+
+;;;; mouse
+;;
+;; One handler for every page: what the click landed on decides.  It
+;; runs in the clicked window, so a listing with the peek open stays
+;; where it is and nothing about focus changes beyond the click itself.
+
+(defun reddigg-ui--mouse-open (event)
+  "Open whatever was clicked in EVENT."
+  (interactive "e")
+  (let* ((pos (event-start event))
+         (win (posn-window pos))
+         (pt (posn-point pos)))
+    (unless (windowp win) (user-error "Nothing here"))
+    (with-selected-window win
+      (with-current-buffer (window-buffer win)
+        (when (integer-or-marker-p pt) (goto-char pt))
+        (cond
+         ((derived-mode-p 'reddigg-ui-peek-mode) (reddigg-ui-peek-view))
+         ((derived-mode-p 'reddigg-ui-image-mode) nil)
+         ((and (derived-mode-p 'reddigg-ui-post-mode) (reddigg-ui--image-at-point-p))
+          (reddigg-ui-view-image))
+         ((reddigg-ui--prop 'reddigg-ui-more) (reddigg-ui--load-more))
+         ((reddigg-ui--prop 'reddigg-ui-post) (reddigg-ui-list-open))
+         ((reddigg-ui--prop 'reddigg-ui-sub) (reddigg-ui-home-open))
+         ((reddigg-ui--prop 'reddigg-ui-more-posts) (reddigg-ui-more-posts))
+         ((thing-at-point 'url t)
+          (let ((url (thing-at-point 'url t)))
+            (if (reddigg-ui--image-url-p url)
+                ;; No post behind a link in a listing's row: it is walked
+                ;; on its own.
+                (reddigg-ui--view-image (reddigg-ui--current-post) url)
+              (browse-url url))))
+         (t nil))))))
 
 ;;;; navigation
 
@@ -568,27 +758,33 @@ its own identity, not by position)."
                 (not (get-text-property p 'reddigg-ui-item-start))))
     p))
 
+(defun reddigg-ui--row-next ()
+  "Move to the next row of this page."
+  (let ((p (reddigg-ui--next-start (point))))
+    (if p (goto-char p) (message "last one"))))
+
+(defun reddigg-ui--row-prev ()
+  "Move to the previous row of this page."
+  (let ((p (1- (reddigg-ui--item-start))))
+    (while (and (> p (point-min)) (not (get-text-property p 'reddigg-ui-item-start)))
+      (setq p (1- p)))
+    (if (get-text-property p 'reddigg-ui-item-start)
+        (goto-char p)
+      (message "first one"))))
+
 (defun reddigg-ui-next ()
-  "Next row."
+  "Next row, next post in a post page, next image while peeking."
   (interactive)
-  (cond ((derived-mode-p 'reddigg-ui-post-mode)
-         (reddigg-ui-walk-next))
-        (t
-         (let ((p (reddigg-ui--next-start (point))))
-           (if p (goto-char p) (message "last one"))))))
+  (cond ((derived-mode-p 'reddigg-ui-post-mode) (reddigg-ui-walk-next))
+        ((reddigg-ui--peek-window) (reddigg-ui--peek-step 1))
+        (t (reddigg-ui--row-next))))
 
 (defun reddigg-ui-prev ()
-  "Previous row."
+  "Previous row, previous post in a post page, previous image while peeking."
   (interactive)
-  (cond ((derived-mode-p 'reddigg-ui-post-mode)
-         (reddigg-ui-walk-prev))
-        (t
-         (let ((p (1- (reddigg-ui--item-start))))
-           (while (and (> p (point-min)) (not (get-text-property p 'reddigg-ui-item-start)))
-             (setq p (1- p)))
-           (if (get-text-property p 'reddigg-ui-item-start)
-               (goto-char p)
-             (message "first one"))))))
+  (cond ((derived-mode-p 'reddigg-ui-post-mode) (reddigg-ui-walk-prev))
+        ((reddigg-ui--peek-window) (reddigg-ui--peek-step -1))
+        (t (reddigg-ui--row-prev))))
 
 (defun reddigg-ui--mark-item (beg end &rest props)
   "Make BEG..END a nav item carrying PROPS."
@@ -601,9 +797,10 @@ its own identity, not by position)."
       (get-text-property (reddigg-ui--item-start) prop)))
 
 (defun reddigg-ui-back ()
-  "Leave the post for its listing, or bury this page."
+  "Close the peek pane, leave the post for its listing, or bury the page."
   (interactive)
   (cond
+   ((reddigg-ui--peek-window) (reddigg-ui-peek-close))
    ((and (derived-mode-p 'reddigg-ui-post-mode) reddigg-ui--restore)
     (let ((config reddigg-ui--restore))
       (setq reddigg-ui--restore nil)
@@ -668,7 +865,7 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
     (reddigg-ui--mark-item b (point) 'reddigg-ui-sub name)
     (when (and icon cell)
       (reddigg-ui--show-image-in-cell
-       cell icon (+ reddigg-ui-icon-size 8)
+       cell icon (+ reddigg-ui-icon-size 8) nil
        :max-width reddigg-ui-icon-size :max-height reddigg-ui-icon-size))))
 
 (defun reddigg-ui--render-home (subs)
@@ -679,7 +876,10 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
       (erase-buffer)
       (setq header-line-format
             (reddigg-ui--header (format "reddit · %d subs" (length subs))
-                                "RET open · o sub · g refresh · ? keys"))
+                                (reddigg-ui--hints (cons "RET open" #'reddigg-ui-home-open)
+                                                   (cons "o sub" #'reddigg-ui-goto-sub)
+                                                   (cons "g refresh"
+                                                         (lambda () (interactive) (reddigg-ui-home t))))))
       (dolist (p reddigg-ui-pinned)
         (reddigg-ui--insert-home-row p (concat "r/" p) "  pinned" nil))
       (reddigg-ui--insert-home-row :front "Frontpage" "  your home feed" nil)
@@ -745,6 +945,8 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
 (defvar-local reddigg-ui--after nil)
 (defvar-local reddigg-ui--posts nil "Post hash tables loaded so far.")
 (defvar-local reddigg-ui--hide-seen nil)
+(defvar-local reddigg-ui--loading nil "A page of posts is in flight.")
+
 
 (defun reddigg-ui--list-path (sub sort scope after)
   ;; old.reddit is picky through the bridge: top and controversial work
@@ -777,12 +979,14 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
 (defun reddigg-ui--load-posts (buf &optional append)
   (with-current-buffer buf
     (let ((after (and append reddigg-ui--after)))
+      (setq reddigg-ui--loading t)
       (message "reddigg: loading...")
       (reddigg-ui--get
        (reddigg-ui--list-path reddigg-ui--sub reddigg-ui--sort reddigg-ui--scope after)
        (lambda (res)
          (when (buffer-live-p buf)
            (with-current-buffer buf
+             (setq reddigg-ui--loading nil)
              (let ((data (gethash "data" res)))
                (setq reddigg-ui--after (gethash "after" data)
                      reddigg-ui--posts
@@ -790,7 +994,11 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
                              (mapcar (lambda (c) (gethash "data" c))
                                      (reddigg-ui--list (gethash "children" data)))))
                (reddigg-ui--render-list)
-               (message "reddigg: %d posts" (length reddigg-ui--posts))))))))))
+               (message "reddigg: %d posts" (length reddigg-ui--posts))))))
+       (lambda (m)
+         (when (buffer-live-p buf)
+           (with-current-buffer buf (setq reddigg-ui--loading nil)))
+         (message "reddigg: %s" m))))))
 
 (defun reddigg-ui--media-tag (post)
   (cond ((eq (gethash "is_video" post) t)
@@ -800,6 +1008,62 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
          (format "gallery %d" (length (reddigg--gallery-urls post))))
         ((reddigg-ui--get-in post "preview" "images" 0 "variants" "gif") "gif")
         ((equal (gethash "post_hint" post) "image") "image")))
+
+(defun reddigg-ui--prefetch-visible (win)
+  "Prefetch the thumbnails of the rows just below WIN's window.
+Scrolling then finds the picture already on disk instead of waiting
+for it, which is most of what makes a listing feel fast."
+  (when (and win (window-live-p win))
+    (with-current-buffer (window-buffer win)
+      (when (derived-mode-p 'reddigg-ui-list-mode)
+        (save-excursion
+          (goto-char (min (point-max) (or (window-end win) (point-max))))
+          (let ((n 0) p)
+            (while (and (< n 12) (setq p (reddigg-ui--next-start (point))))
+              (goto-char p)
+              (when-let* ((url (get-text-property p 'reddigg-ui-thumb-url)))
+                (reddigg-ui--prefetch url))
+              (cl-incf n)
+              (goto-char (min (point-max) (1+ p))))))))))
+
+(defun reddigg-ui--more-near (win)
+  "Load the next page when WIN's window has reached the listing's end."
+  (when (and win (window-live-p win))
+    (with-current-buffer (window-buffer win)
+      (when (and (derived-mode-p 'reddigg-ui-list-mode)
+                 reddigg-ui--after
+                 (not reddigg-ui--loading)
+                 (< (point-min) (point-max)))
+        (let ((end (or (window-end win) (point-max)))
+              (last (save-excursion (goto-char (point-max))
+                                    (reddigg-ui--item-start))))
+          (when (>= end last)
+            (reddigg-ui--load-posts (current-buffer) t)))))))
+
+(defvar reddigg-ui--scroll-timer nil "Pending scroll work, if any.")
+
+(defun reddigg-ui--on-scroll (win _start)
+  "Keep pictures and the next page coming as a listing scrolls.
+Scroll hooks run in the middle of redisplay, where `window-end' is not
+reliable and starting work in the buffer is unsafe, so the work waits
+for the next idle moment."
+  (when (and (derived-mode-p 'reddigg-ui-list-mode)
+             (not (and reddigg-ui--scroll-timer
+                       (memq reddigg-ui--scroll-timer timer-list))))
+    (let ((buffer (current-buffer)))
+      (setq reddigg-ui--scroll-timer
+            (run-at-time
+             0.05 nil
+             (lambda ()
+               (setq reddigg-ui--scroll-timer nil)
+               (when (and (buffer-live-p buffer)
+                          (window-live-p win)
+                          (eq (window-buffer win) buffer))
+                 (with-current-buffer buffer
+                   (reddigg-ui--prefetch-visible win)
+                   (reddigg-ui--more-near win)))))))))
+
+(add-hook 'window-scroll-functions #'reddigg-ui--on-scroll)
 
 (defun reddigg-ui--render-list ()
   (let ((inhibit-read-only t)
@@ -812,8 +1076,12 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
             (cl-incf hidden)
           (reddigg-ui--insert-row p seen))))
     (insert "\n"
-            (propertize (if reddigg-ui--after "  > more posts" "  end of listing")
-                        'face 'reddigg-ui-media)
+            (apply #'propertize (if reddigg-ui--after "  > more posts" "  end of listing")
+                   'face 'reddigg-ui-media
+                   (if reddigg-ui--after
+                       (list 'reddigg-ui-more-posts t 'mouse-face 'highlight
+                             'help-echo "click or > for the next page")
+                     nil))
             (if (> hidden 0)
                 (propertize (format "        %d seen hidden (H)" hidden)
                             'face 'reddigg-ui-header-dim)
@@ -827,12 +1095,23 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
                    (if (memq reddigg-ui--sort '(top controversial))
                        (format " %s" reddigg-ui--scope) "")
                    (length reddigg-ui--posts))
-           (if reddigg-ui--hide-seen "n/p · RET open · H show seen · ? keys"
-             "n/p · RET open · s sort · T scope · ? keys")))
+           (if reddigg-ui--hide-seen
+               (reddigg-ui--hints (cons "n/p" #'reddigg-ui-next)
+                                  (cons "RET open" #'reddigg-ui-list-open)
+                                  (cons "i peek" #'reddigg-ui-peek-image)
+                                  (cons "I view" #'reddigg-ui-view-image)
+                                  (cons "H show seen" #'reddigg-ui-toggle-hide-seen))
+             (reddigg-ui--hints (cons "n/p" #'reddigg-ui-next)
+                                (cons "RET open" #'reddigg-ui-list-open)
+                                (cons "i peek" #'reddigg-ui-peek-image)
+                                (cons "I view" #'reddigg-ui-view-image)
+                                (cons "s sort" #'reddigg-ui-sort)
+                                (cons "T scope" #'reddigg-ui-scope)))))
     (goto-char (point-min))
     (if-let* ((m (and id (text-property-search-forward 'reddigg-ui-pid id #'equal))))
         (goto-char (prop-match-beginning m))
-      (reddigg-ui--snap))))
+      (reddigg-ui--snap))
+    (reddigg-ui--prefetch-visible (get-buffer-window (current-buffer) t))))
 
 (defun reddigg-ui--insert-row (post seen)
   "Insert POST's row; SEEN dims the title."
@@ -868,7 +1147,10 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
               "")
             "\n")
     (reddigg-ui--mark-item start (point) 'reddigg-ui-post post
-                           'reddigg-ui-pid (gethash "id" post))
+                           'reddigg-ui-pid (gethash "id" post)
+                           'reddigg-ui-thumb-url (car-safe spec)
+                           'mouse-face 'highlight
+                           'help-echo "RET open · i peek · I view")
     cell))
 
 (defun reddigg-ui--dim-row ()
@@ -947,6 +1229,37 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
   (and (stringp url)
        (string-match-p "\\`https://\\(?:i\\.redd\\.it\\|i\\.imgur\\.com\\|preview\\.redd\\.it\\)/[^ ?]+\\.\\(?:jpe?g\\|png\\|gif\\|webp\\)" url)))
 
+(defun reddigg-ui--original-url (post url)
+  "The full-size counterpart of URL in POST, or nil.
+Reddit's preview ladder stops at 1080 wide, which is why the post's own
+link and the gallery item behind the preview are still worth reaching
+for: they are the multi-megabyte originals, fetched only when the
+viewer is asked for natural size.  Nil means URL is the best there is:
+a gif (reddit's gif source is the file itself), a direct image link
+with no preview, or a URL this post does not own (an image linked in a
+comment)."
+  (when (and (hash-table-p post) (stringp url)
+             (member url (reddigg-ui--post-image-urls post)))
+    (let* ((img0 (reddigg-ui--get-in post "preview" "images" 0))
+           (source (and img0 (reddigg-ui--get-in img0 "source" "url")))
+           (gif (and img0 (reddigg-ui--get-in img0 "variants" "gif" "source" "url")))
+           (direct (gethash "url" post))
+           (gallery (and (eq (gethash "is_gallery" post) t)
+                         (reddigg-ui--gallery-urls post)))
+           (index (and gallery (seq-position gallery url #'equal))))
+      (cond
+       ((equal url gif) nil)
+       (index
+        ;; Gallery order is the same in both lists: the nth preview is
+        ;; the nth original.  A gif's original may be an mp4 this viewer
+        ;; cannot decode, so it has to still look like a picture.
+        (let ((full (nth index (reddigg--gallery-urls post))))
+          (and full (not (equal full url))
+               (reddigg-ui--image-url-p full)
+               full)))
+       ((and (reddigg-ui--image-url-p direct) (not (equal direct url))) direct)
+       ((and source (not (equal source url))) source)))))
+
 (defun reddigg-ui--post-image-urls (post)
   "Image URLs to show for POST: gallery, direct image, gif, or its preview."
   (when post
@@ -959,10 +1272,12 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
                                                          reddigg-ui-image-width))
                                          res)))
                              (car res)))))
-      (cond ((eq (gethash "is_gallery" post) t) (reddigg--gallery-urls post))
+      ;; A preview resolution before the post's own link: the link is
+      ;; usually the multi-megabyte original.
+      (cond ((eq (gethash "is_gallery" post) t) (reddigg-ui--gallery-urls post))
             (gif (list gif))
-            ((reddigg-ui--image-url-p url) (list url))
             (fit (list (gethash "url" fit)))
+            ((reddigg-ui--image-url-p url) (list url))
             (img0 (list (reddigg-ui--get-in img0 "source" "url")))))))
 
 (defun reddigg-ui--video-url (post)
@@ -1011,29 +1326,639 @@ Reddit's fallback_url is video only, so the HLS stream (with sound) goes first."
     (kill-new u)
     (message "%s" u)))
 
-(defun reddigg-ui-view-post-image ()
-  "Show this post's image."
-  (interactive)
-  (let* ((p (or (reddigg-ui--current-post) (user-error "No post here")))
-         (urls (reddigg-ui--post-image-urls p)))
-    (if (not urls) (user-error "No image in this post")
-      (reddigg-ui--image-wide (car urls)))))
+;;;; the image viewer
+;;
+;; One buffer that takes the frame, shows an image at fit or natural
+;; size and walks a list of them with the arrows: the gallery of the
+;; post you came from, then the images of the listing's other posts.  q
+;; puts the frame back exactly as it was; the post keeps its state, so
+;; nothing reloads.  The image is decoded from the same disk cache the
+;; thumbnails use, so walking a listing's pictures costs no requests.
+;;
+;; Fit and zoom work on the preview (1080 wide, a fraction of the
+;; bytes).  Asking for natural size on a picture that has a bigger
+;; version fetches the original behind the preview already on screen,
+;; because that is the only way to see the pixels the photo actually
+;; has; nothing downloads an original that nobody asked for.
 
-(defun reddigg-ui--image-wide (url)
-  "Show URL at its natural size in its own buffer."
-  (reddigg-ui--fetch-image
-   url
-   (lambda (img)
-     (if (not img) (message "reddigg: could not load %s" url)
-       (with-current-buffer (get-buffer-create "*reddigg image*")
-         (special-mode)
-         (let ((inhibit-read-only t))
-           (erase-buffer)
-           (insert-image img)
-           (insert "\n" (propertize url 'face 'reddigg-ui-meta) "\n"))
-         (goto-char (point-min))
-         (switch-to-buffer (current-buffer)))))
-   :max-width 1600))
+(defcustom reddigg-ui-image-max-height 0.85
+  "Tallest a post's inline image may be, as a fraction of the window."
+  :type 'float)
+
+(defvar-local reddigg-ui--img-entries nil
+  "Entries (URL POST TOTAL ORIGINAL) the viewer walks.")
+(defvar-local reddigg-ui--img-index 0 "Index into `reddigg-ui--img-entries'.")
+(defvar-local reddigg-ui--img-fit t "Non-nil: scale to the window, else natural size.")
+(defvar-local reddigg-ui--img-zoom 1.0 "Multiplier on the fit size.")
+(defvar-local reddigg-ui--img-image nil "The image object on screen.")
+(defvar-local reddigg-ui--img-gen 0 "Bumped per draw so a late fetch cannot paint.")
+(defvar-local reddigg-ui--img-caps nil "Pixel caps the image on screen was made for.")
+(defvar-local reddigg-ui--img-restore nil "Window configuration q puts back.")
+(defvar-local reddigg-ui--img-point nil "Marker in the buffer the viewer came from.")
+(defvar-local reddigg-ui--img-url nil "URL of the picture on screen.")
+(defvar-local reddigg-ui--img-original nil "Non-nil when the picture on screen is the original.")
+(defvar-local reddigg-ui--img-loading nil
+  "Non-nil while an original downloads behind the preview.")
+(defvar-local reddigg-ui--img-want nil
+  "Hash of the preview URLs this viewer session wants at full size.")
+
+(defun reddigg-ui--image-entries (post)
+  "Entries (URL POST TOTAL ORIGINAL) for all of POST's images."
+  (let ((urls (reddigg-ui--post-image-urls post)))
+    (mapcar (lambda (u) (list u post (length urls)
+                             (reddigg-ui--original-url post u)))
+            urls)))
+
+(defun reddigg-ui--same-post-p (a b)
+  "Non-nil when A and B are the same reddit post.
+The post page fetches its own copy of the JSON, so the listing's hash
+table for it is a different object with the same id."
+  (and (hash-table-p a) (hash-table-p b)
+       (equal (gethash "id" a) (gethash "id" b))
+       (gethash "id" a) t))
+
+;; The pane's own state, declared with the pane further down: opening
+;; the viewer from it walks the listing it follows.
+(defvar reddigg-ui--peek-from)
+
+(defun reddigg-ui--image-context (post &optional url)
+  "Entries to walk for POST, and the index of its first image.
+A post opened from a listing gets the loaded listing's other posts too,
+in their order, so the arrows keep reading pictures after the gallery.
+URL, when given, starts at that picture; a picture the post does not
+own (an image linked in a comment) is added before the post's own.  A
+nil POST with URL walks that one picture alone."
+  (if (null post)
+      (cons (list (list url nil 1 nil)) 0)
+    (let* ((listing (cond ((derived-mode-p 'reddigg-ui-post-mode) reddigg-ui--from)
+                          ((derived-mode-p 'reddigg-ui-list-mode) (current-buffer))
+                          ;; The pane knows the listing it follows.
+                          ((derived-mode-p 'reddigg-ui-peek-mode)
+                           reddigg-ui--peek-from)))
+           (posts (if (and listing (buffer-live-p listing))
+                      (buffer-local-value 'reddigg-ui--posts listing)
+                    (list post)))
+           (entries (apply #'append (mapcar #'reddigg-ui--image-entries posts)))
+           (start (or (seq-position entries post (lambda (e p)
+                                                   (reddigg-ui--same-post-p (nth 1 e) p)))
+                      0)))
+      (unless (and entries (reddigg-ui--same-post-p (nth 1 (nth start entries)) post))
+        ;; The post is not one of the listing's (a permalink, say).
+        (setq entries (reddigg-ui--image-entries post)
+              start 0))
+      (if (null url)
+          (cons entries start)
+        (if-let* ((at (seq-position entries url (lambda (e u) (equal (nth 0 e) u)))))
+            (cons entries at)
+          (let ((entry (list url post 1 (reddigg-ui--original-url post url))))
+            (cons (append (seq-take entries start) (list entry) (seq-drop entries start))
+                  start)))))))
+
+(defun reddigg-ui--image-caps (win zoom fit)
+  "Pixel caps (WIDTH . HEIGHT) for an image in WIN, or nil for natural."
+  (when fit
+    (cons (max 1 (round (* (window-body-width win t) (or zoom 1.0))))
+          (max 1 (round (* (window-body-height win t) (or zoom 1.0)))))))
+
+(defun reddigg-ui--select-page-window ()
+  "Select a window that may take the whole frame.
+The peek pane is a side window, and `delete-other-windows' refuses to
+make one the only window, so opening the viewer from inside the pane
+has to land on the page's own window first."
+  (when (window-parameter (selected-window) 'window-side)
+    (when-let* ((win (seq-find (lambda (w)
+                                 (null (window-parameter w 'window-side)))
+                               (window-list nil 'no-minibuffer))))
+      (select-window win))))
+
+(defun reddigg-ui--view-image (post &optional url)
+  "Show one of POST's images in the full-frame viewer.
+With URL, start there; else at POST's first image (or the gallery image
+the post page is on).  POST nil with URL shows that one picture alone."
+  (let* ((ctx (reddigg-ui--image-context post url))
+         (entries (car ctx))
+         (start (cdr ctx))
+         (buf (get-buffer-create "*reddigg image*")))
+    (unless (and entries (nth 0 (nth start entries)))
+      (user-error "No image in this post"))
+    (let ((config (current-window-configuration))
+          (pt (point-marker)))
+      (with-current-buffer buf
+        (unless (derived-mode-p 'reddigg-ui-image-mode) (reddigg-ui-image-mode))
+        (setq reddigg-ui--img-entries entries
+              reddigg-ui--img-index (max 0 (or start 0))
+              reddigg-ui--img-fit t
+              reddigg-ui--img-zoom 1.0
+              reddigg-ui--img-want (make-hash-table :test 'equal)
+              reddigg-ui--img-url nil
+              reddigg-ui--img-original nil
+              reddigg-ui--img-loading nil
+              reddigg-ui--img-restore config
+              reddigg-ui--img-point pt))
+      ;; Outside the `with-current-buffer': switching here leaves the
+      ;; window (and the next command) on the viewer, not on the page.
+      (reddigg-ui--select-page-window)
+      (switch-to-buffer buf)
+      (delete-other-windows)
+      (reddigg-ui--image-draw))))
+
+(defun reddigg-ui--image-full-p (url)
+  "Non-nil when this viewer session wants URL at its own pixel size."
+  (and url reddigg-ui--img-want (gethash url reddigg-ui--img-want)))
+
+(defun reddigg-ui--image-blank (text)
+  "Erase the viewer and show TEXT."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert (propertize text 'face 'reddigg-ui-meta))))
+
+(defun reddigg-ui--image-unpan (win)
+  "Scroll WIN back to the picture's top left corner."
+  (when (windowp win)
+    (ignore-errors
+      (set-window-hscroll win 0)
+      (set-window-vscroll win 0 t))))
+
+(defun reddigg-ui--image-paint (buf img url gen)
+  "Put IMG (from URL) on screen, when that draw is still the current one.
+A nil IMG means the bytes could not be decoded: say so in its place."
+  (when (and (buffer-live-p buf)
+             (equal (buffer-local-value 'reddigg-ui--img-gen buf) gen)
+             (equal (buffer-local-value 'reddigg-ui--img-url buf) url))
+    (with-current-buffer buf
+      (reddigg-ui--image-place img url))))
+
+(defun reddigg-ui--image-draw (&optional win)
+  "Draw the current entry at the current size, measured on WIN."
+  (let* ((entry (reddigg-ui--image-entry))
+         (url (and entry (nth 0 entry)))
+         (orig (and entry (nth 3 entry)))
+         (full (and orig (reddigg-ui--image-full-p url)))
+         (shown (if full orig url))
+         (buf (current-buffer))
+         (gen (cl-incf reddigg-ui--img-gen))
+         (win (or win (get-buffer-window buf t)))
+         (caps (reddigg-ui--image-caps win reddigg-ui--img-zoom reddigg-ui--img-fit))
+         (props (when caps (list :max-width (car caps) :max-height (cdr caps)))))
+    (unless url (user-error "No image to show"))
+    (reddigg-ui--stop-animation reddigg-ui--img-image)
+    (reddigg-ui--image-unpan win)
+    (setq reddigg-ui--img-caps caps
+          reddigg-ui--img-url shown
+          reddigg-ui--img-original (and full t)
+          reddigg-ui--img-loading nil)
+    (setq header-line-format (reddigg-ui--image-header entry))
+    (reddigg-ui--image-blank "loading...")
+    (reddigg-ui--load-image
+     shown
+     (lambda (img) (reddigg-ui--image-paint buf img shown gen))
+     (not full)
+     props
+     ;; Jump the download queue: the picture on screen must not wait
+     ;; behind the forty thumbnails the listing asked for.
+     t)))
+
+(defun reddigg-ui--image-place (img url)
+  "Put IMG (from URL) on the viewer's first line."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (if (not img)
+        (insert (propertize (format "cannot load %s" url) 'face 'error))
+      (insert-image img)
+      ;; `insert-image' copies the spec, and the copy is what redisplay
+      ;; animates: animate that one, not the object we were handed.
+      (setq reddigg-ui--img-image
+            (reddigg-ui--animate (get-text-property (point-min) 'display)
+                                 (point-min))))
+    (goto-char (point-min))))
+
+(defun reddigg-ui--image-header (entry)
+  "Header line text for the viewer, on ENTRY."
+  (let* ((post (nth 1 entry))
+         (title (or (and (hash-table-p post) (gethash "title" post)) ""))
+         (size (if reddigg-ui--img-fit
+                   (format "%d%%" (round (* 100 reddigg-ui--img-zoom)))
+                 "natural"))
+         (quality (cond (reddigg-ui--img-loading "preview, original loading")
+                        (reddigg-ui--img-original "original")
+                        ((nth 3 entry) "preview"))))
+    (reddigg-ui--header
+     (mapconcat #'identity
+                (delq nil (list (truncate-string-to-width title 60 nil nil "…")
+                                (format "%d/%d" (1+ reddigg-ui--img-index)
+                                        (length reddigg-ui--img-entries))
+                                size quality))
+                " · ")
+     (concat (reddigg-ui--hint "< > image" #'reddigg-ui-image-next) " · "
+             (reddigg-ui--hint "f fit/natural" #'reddigg-ui-image-fit) " · "
+             (reddigg-ui--hint "+/- zoom" #'reddigg-ui-image-zoom) " · "
+             (reddigg-ui--hint "c t h n pan") " · "
+             (reddigg-ui--hint "q back" #'reddigg-ui-image-back)))))
+
+(defun reddigg-ui--image-entry () (nth reddigg-ui--img-index reddigg-ui--img-entries))
+
+(defun reddigg-ui-image-next ()
+  "Next image (wraps around)."
+  (interactive)
+  (setq reddigg-ui--img-index
+        (mod (1+ reddigg-ui--img-index) (length reddigg-ui--img-entries)))
+  (reddigg-ui--image-draw))
+
+(defun reddigg-ui-image-prev ()
+  "Previous image (wraps around)."
+  (interactive)
+  (setq reddigg-ui--img-index
+        (mod (1- reddigg-ui--img-index) (length reddigg-ui--img-entries)))
+  (reddigg-ui--image-draw))
+
+(defun reddigg-ui--image-wants-original-p ()
+  "Non-nil when the entry on screen has a larger version not yet asked for."
+  (let ((entry (reddigg-ui--image-entry)))
+    (and entry (nth 3 entry)
+         (not (reddigg-ui--image-full-p (nth 0 entry))))))
+
+(defun reddigg-ui--image-original-load ()
+  "Fetch the current entry's original, swapping it in behind the preview.
+The preview keeps the screen while the multi-megabyte file downloads,
+and a failure keeps it for good and says so rather than leaving a hole."
+  (let* ((entry (reddigg-ui--image-entry))
+         (url (nth 0 entry))
+         (orig (nth 3 entry))
+         (buf (current-buffer))
+         (gen reddigg-ui--img-gen))
+    (unless orig (user-error "No larger version of this picture"))
+    (puthash url t reddigg-ui--img-want)
+    (setq reddigg-ui--img-loading t
+          ;; Natural size: the original's own pixels, no caps.
+          reddigg-ui--img-caps nil)
+    (setq header-line-format (reddigg-ui--image-header entry))
+    (reddigg-ui--load-image
+     orig
+     (lambda (img)
+       (when (and (buffer-live-p buf)
+                  (equal (buffer-local-value 'reddigg-ui--img-gen buf) gen))
+         (with-current-buffer buf
+           (setq reddigg-ui--img-loading nil)
+           (cond
+            ((null img)
+             (remhash url reddigg-ui--img-want)
+             (message "reddigg: cannot load the original, staying on the preview")
+             (when (not reddigg-ui--img-fit)
+               (setq reddigg-ui--img-fit t)
+               (reddigg-ui--image-draw))
+             (setq header-line-format (reddigg-ui--image-header entry)))
+            ((not reddigg-ui--img-fit)
+             ;; It arrived after all: the fit view is the original now.
+             (setq reddigg-ui--img-original t)
+             (reddigg-ui--image-draw))
+            (t
+             (setq reddigg-ui--img-url orig
+                   reddigg-ui--img-original t)
+             (setq header-line-format (reddigg-ui--image-header entry))
+             (reddigg-ui--image-place img orig))))))
+     nil nil t)))
+
+(defun reddigg-ui-image-fit ()
+  "Toggle between fitting the window and the image's own pixel size.
+Natural size on a preview fetches the original first: the preview stays
+on screen until it lands, so the switch shows the whole picture at once."
+  (interactive)
+  (setq reddigg-ui--img-fit (not reddigg-ui--img-fit)
+        reddigg-ui--img-zoom 1.0)
+  (if (and (not reddigg-ui--img-fit) (reddigg-ui--image-wants-original-p))
+      (progn (reddigg-ui--image-original-load)
+             (message "reddigg: natural size, loading the original..."))
+    (reddigg-ui--image-draw)
+    (message (if reddigg-ui--img-fit "reddigg: fit to window" "reddigg: natural size"))))
+
+(defun reddigg-ui-image-reset ()
+  "Back to fit, no zoom, top left corner."
+  (interactive)
+  (setq reddigg-ui--img-fit t
+        reddigg-ui--img-zoom 1.0)
+  (reddigg-ui--image-draw))
+
+;; Panning is `image-mode''s own pixel-wise scrolling, on the keys
+;; xah-fly-keys uses to move by line and character, so the picture moves
+;; the way the cursor would.  That costs the viewer its n/p: n is pan
+;; right now, and the arrows switch images instead.
+
+(defun reddigg-ui--image-pan (dir)
+  "Pan DIR (left, right, up, down): show more of that side of the picture.
+A few columns or lines at a time, unlike `image-scroll-*' alone: a
+whole screen loses the place you were looking at; a prefix does that
+whole-screen jump instead."
+  (let ((whole current-prefix-arg)
+        (cols 8)
+        (lines 4))
+    ;; `image-forward-hscroll' and `image-next-line' take a negative
+    ;; N to go the other way, and a bigger N means the view moves
+    ;; towards the far edge: the picture itself slides the other way,
+    ;; which is what panning looks like.
+    (pcase dir
+      ('left (if whole (image-scroll-right nil) (image-forward-hscroll (- cols))))
+      ('right (if whole (image-scroll-left nil) (image-forward-hscroll cols)))
+      ('up (if whole (image-scroll-down nil) (image-next-line (- lines))))
+      ('down (if whole (image-scroll-up nil) (image-next-line lines))))))
+
+(defun reddigg-ui-image-pan-left () "Pan the picture left." (interactive)
+  (reddigg-ui--image-pan 'left))
+(defun reddigg-ui-image-pan-right () "Pan the picture right." (interactive)
+  (reddigg-ui--image-pan 'right))
+(defun reddigg-ui-image-pan-up () "Pan the picture up." (interactive)
+  (reddigg-ui--image-pan 'up))
+(defun reddigg-ui-image-pan-down () "Pan the picture down." (interactive)
+  (reddigg-ui--image-pan 'down))
+
+(defun reddigg-ui-image-zoom (dir)
+  "Zoom in (DIR 1) or out (DIR -1); a prefix asks instead."
+  (interactive (list (if current-prefix-arg -1 1)))
+  (let ((next (* reddigg-ui--img-zoom (if (> dir 0) 1.25 (/ 1.25)))))
+    (when (or (> next 8) (< next 0.2))
+      (user-error "Zoom stops at %s" (if (> dir 0) "800%" "20%")))
+    (setq reddigg-ui--img-zoom next
+          reddigg-ui--img-fit t)
+    (reddigg-ui--image-draw)
+    (message "%d%%" (round (* 100 next)))))
+
+(defun reddigg-ui-image-gif ()
+  "Play or pause an animated image."
+  (interactive)
+  (let ((img reddigg-ui--img-image))
+    (unless (and img (image-multi-frame-p img))
+      (user-error "Not an animated image"))
+    (if-let* ((timer (image-animate-timer img)))
+        (progn (cancel-timer timer) (message "reddigg: gif paused"))
+      (reddigg-ui--animate img (point-min))
+      (message "reddigg: gif playing"))))
+
+(defun reddigg-ui-image-browse ()
+  "Open the current image's post in the browser."
+  (interactive)
+  (let* ((entry (reddigg-ui--image-entry))
+         (post (nth 1 entry)))
+    (browse-url (if (and (hash-table-p post) (gethash "permalink" post))
+                    (concat "https://www.reddit.com" (gethash "permalink" post))
+                  (nth 0 entry)))))
+
+(defun reddigg-ui-image-copy ()
+  "Copy the URL of the picture on screen."
+  (interactive)
+  (let ((url (or reddigg-ui--img-url (nth 0 (reddigg-ui--image-entry)))))
+    (kill-new url)
+    (message "%s" url)))
+
+(defun reddigg-ui-image-play ()
+  "Play the current entry's post in mpv, when it has a video."
+  (interactive)
+  (let* ((post (nth 1 (reddigg-ui--image-entry)))
+         (url (and (hash-table-p post) (reddigg-ui--video-url post))))
+    (unless url (user-error "No video in this post"))
+    (funcall reddigg-ui-player-function url)))
+
+(defun reddigg-ui-image-back ()
+  "Put the frame back where it was."
+  (interactive)
+  (let ((config reddigg-ui--img-restore)
+        (pt reddigg-ui--img-point))
+    (setq reddigg-ui--img-restore nil)
+    (if (and config (ignore-errors (set-window-configuration config) t))
+        (progn (when (and pt (marker-buffer pt) (eq (window-buffer) (marker-buffer pt)))
+                 (goto-char (marker-position pt)))
+               (set-buffer (window-buffer (selected-window))))
+      (quit-window t))))
+
+(defvar reddigg-ui-image-mode-map (make-sparse-keymap)
+  "Keys of the image viewer.")
+
+(define-key reddigg-ui-image-mode-map "q" #'reddigg-ui-image-back)
+(define-key reddigg-ui-image-mode-map (kbd "DEL") #'reddigg-ui-image-back)
+(define-key reddigg-ui-image-mode-map (kbd "<right>") #'reddigg-ui-image-next)
+(define-key reddigg-ui-image-mode-map (kbd "<left>") #'reddigg-ui-image-prev)
+(define-key reddigg-ui-image-mode-map "h" #'reddigg-ui-image-pan-left)
+(define-key reddigg-ui-image-mode-map "n" #'reddigg-ui-image-pan-right)
+(define-key reddigg-ui-image-mode-map "c" #'reddigg-ui-image-pan-up)
+(define-key reddigg-ui-image-mode-map "t" #'reddigg-ui-image-pan-down)
+(define-key reddigg-ui-image-mode-map "f" #'reddigg-ui-image-fit)
+(define-key reddigg-ui-image-mode-map "+" (lambda () (interactive) (reddigg-ui-image-zoom 1)))
+(define-key reddigg-ui-image-mode-map "=" (lambda () (interactive) (reddigg-ui-image-zoom 1)))
+(define-key reddigg-ui-image-mode-map "-" (lambda () (interactive) (reddigg-ui-image-zoom -1)))
+(define-key reddigg-ui-image-mode-map "0" #'reddigg-ui-image-reset)
+(define-key reddigg-ui-image-mode-map "g" #'reddigg-ui-image-gif)
+(define-key reddigg-ui-image-mode-map "o" #'reddigg-ui-image-browse)
+(define-key reddigg-ui-image-mode-map "w" #'reddigg-ui-image-copy)
+(define-key reddigg-ui-image-mode-map "v" #'reddigg-ui-image-play)
+(define-key reddigg-ui-image-mode-map (kbd "<mouse-1>") #'reddigg-ui--mouse-open)
+
+(define-derived-mode reddigg-ui-image-mode special-mode "reddigg-image"
+  "Full-frame reddit image viewer."
+  (setq-local truncate-lines nil
+              cursor-type nil
+              buffer-undo-list t
+              mode-line-format nil
+              reddigg-ui--img-fit t
+              ;; Panning is `image-mode''s scrolling, and its window
+              ;; bookkeeping starts out `t' meaning "not set up"; it
+              ;; wants a list here (this mode is not `image-mode').
+              image-mode-winprops-alist nil))
+
+;;;; the peek pane
+;;
+;; i in a listing (or the frontpage) shows the row's image in a side
+;; window without moving focus: the pane follows the listing's point,
+;; n/p skip to the next row that has a picture, q closes it.  The pane
+;; is a real Emacs window, so resizing the frame re-fits it, and
+;; clicking it opens the full viewer.
+
+(defvar-local reddigg-ui--peek-from nil "The listing the pane follows.")
+(defvar-local reddigg-ui--peek-post nil "The post the pane shows.")
+(defvar-local reddigg-ui--peek-url nil "The URL the pane shows.")
+(defvar-local reddigg-ui--peek-gen 0 "Bumped per draw so a late fetch cannot paint.")
+
+(defconst reddigg-ui--peek-buffer "*reddigg peek*")
+
+(defun reddigg-ui--peek-window ()
+  "The live peek window, or nil."
+  (let ((buf (get-buffer reddigg-ui--peek-buffer)))
+    (and buf (get-buffer-window buf t))))
+
+(defun reddigg-ui--peek-draw (post url &optional from win)
+  "Show URL, POST's image, in the pane, following FROM's rows.
+FROM is only passed when the pane is (re)opened: the mode kills
+buffer-local variables, so it must be set after the mode runs."
+  (let ((buf (get-buffer-create reddigg-ui--peek-buffer)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'reddigg-ui-peek-mode) (reddigg-ui-peek-mode))
+      (when from (setq reddigg-ui--peek-from from))
+      (setq reddigg-ui--peek-post post
+            reddigg-ui--peek-url url
+            header-line-format (reddigg-ui--peek-header
+                                post (length (reddigg-ui--post-image-urls post))))
+      (let ((inhibit-read-only t)
+            (gen (cl-incf reddigg-ui--peek-gen))
+            (win (or win (get-buffer-window buf t))))
+        (reddigg-ui--stop-animation (get-text-property (point-min) 'display))
+        (erase-buffer)
+        (insert (propertize "loading..." 'face 'reddigg-ui-meta))
+        (when win
+          (reddigg-ui--fetch-image
+           url
+           (lambda (img)
+             (when (and (buffer-live-p buf)
+                        (buffer-local-value 'reddigg-ui--peek-gen buf) gen)
+               (with-current-buffer buf
+                 (let ((inhibit-read-only t))
+                   (erase-buffer)
+                   (if img
+                       (progn (insert-image img)
+                              (reddigg-ui--animate
+                               (get-text-property (point-min) 'display)
+                               (point-min)))
+                     (insert (propertize "cannot load" 'face 'error)))
+                   (goto-char (point-min))))))
+           :max-width (max 1 (round (* (window-body-width win t) 0.96)))
+           :max-height (window-body-height win t)))))))
+
+(defun reddigg-ui--peek-header (post total)
+  "Header line for the pane showing POST, one of TOTAL images."
+  (let ((title (or (and (hash-table-p post) (gethash "title" post)) "")))
+    (reddigg-ui--header
+     (format "%s%s"
+             (truncate-string-to-width title 48 nil nil "…")
+             (if (> total 1) (format " · %d images" total) ""))
+     (concat (reddigg-ui--hint "RET view" #'reddigg-ui-peek-view) " · "
+             (reddigg-ui--hint "q close" #'reddigg-ui-peek-close)))))
+
+(defun reddigg-ui-peek (&optional post)
+  "Show the image of POST (default: the one at point) in a side pane."
+  (interactive)
+  (let* ((post (or post (reddigg-ui--current-post) (user-error "No post here")))
+         (url (car (reddigg-ui--post-image-urls post))))
+    (unless url (user-error "No image in this post"))
+    (let ((buf (get-buffer-create reddigg-ui--peek-buffer))
+          (from (current-buffer)))
+      (unless (reddigg-ui--peek-window)
+        (display-buffer buf '((display-buffer-in-side-window)
+                              (side . right)
+                              (slot . 0)
+                              (window-width . 0.45)
+                              (preserve-size . (t . t)))))
+      (unless (reddigg-ui--peek-window)
+        (user-error "Could not open a side window"))
+      (reddigg-ui--peek-draw post url from))))
+
+(defun reddigg-ui-peek-close ()
+  "Close the side pane."
+  (interactive)
+  (let ((win (reddigg-ui--peek-window))
+        (buf (get-buffer reddigg-ui--peek-buffer)))
+    (when win (delete-window win))
+    (when (buffer-live-p buf) (kill-buffer buf))))
+
+(defun reddigg-ui-peek-view ()
+  "Open the pane's image in the full viewer."
+  (interactive)
+  (unless (and reddigg-ui--peek-post reddigg-ui--peek-url)
+    (user-error "Nothing in the pane"))
+  (reddigg-ui--view-image reddigg-ui--peek-post reddigg-ui--peek-url))
+
+(defun reddigg-ui--peek-state (var)
+  "VAR as the pane's buffer holds it."
+  (let ((buf (get-buffer reddigg-ui--peek-buffer)))
+    (and buf (buffer-local-value var buf))))
+
+(defun reddigg-ui--peek-follow ()
+  "Point the pane at the image of the row at point.
+Runs in the listing, which is why the pane's own state is read from its
+buffer instead of from here."
+  (when (reddigg-ui--peek-window)
+    (let ((post (reddigg-ui--current-post))
+          (shown (reddigg-ui--peek-state 'reddigg-ui--peek-post)))
+      (when (and post (not (eq post shown)))
+        (when-let* ((url (car (reddigg-ui--post-image-urls post))))
+          (reddigg-ui--peek-draw post url))))))
+
+(defun reddigg-ui--peek-follow-command ()
+  "`post-command-hook' of a listing while the pane is open."
+  (when (and (reddigg-ui--peek-window) (reddigg-ui--current-post))
+    (reddigg-ui--peek-follow)))
+
+(defvar reddigg-ui-peek-mode-map (make-sparse-keymap)
+  "Keys of the peek pane.")
+
+(define-key reddigg-ui-peek-mode-map "q" #'reddigg-ui-peek-close)
+(define-key reddigg-ui-peek-mode-map (kbd "DEL") #'reddigg-ui-peek-close)
+(define-key reddigg-ui-peek-mode-map (kbd "RET") #'reddigg-ui-peek-view)
+(define-key reddigg-ui-peek-mode-map "I" #'reddigg-ui-peek-view)
+(define-key reddigg-ui-peek-mode-map (kbd "<mouse-1>") #'reddigg-ui-peek-view)
+(define-key reddigg-ui-peek-mode-map "n" #'reddigg-ui-peek-next)
+(define-key reddigg-ui-peek-mode-map "p" #'reddigg-ui-peek-prev)
+
+(define-derived-mode reddigg-ui-peek-mode special-mode "reddigg-peek"
+  "Side pane with the image of the row at point in a listing."
+  (setq-local truncate-lines nil
+              cursor-type nil
+              buffer-undo-list t
+              mode-line-format nil))
+
+(defun reddigg-ui-peek-next () "Peek the next image of the listing." (interactive)
+  (reddigg-ui--peek-step 1))
+(defun reddigg-ui-peek-prev () "Peek the previous image of the listing." (interactive)
+  (reddigg-ui--peek-step -1))
+
+(defun reddigg-ui--peek-step (dir)
+  "Move the source listing by one image in DIR and follow it."
+  (let* ((from (reddigg-ui--peek-state 'reddigg-ui--peek-from))
+         (src (and from (buffer-live-p from) from)))
+    (if (not src)
+        (user-error "No listing behind this pane")
+      (let ((win (get-buffer-window src t)) (moved 0) done)
+        (unless win (user-error "The listing is not on screen"))
+        (with-selected-window win
+          (with-current-buffer src
+            (while (and (not done) (< moved 60))
+              (let ((before (point)))
+                (if (> dir 0) (reddigg-ui--row-next) (reddigg-ui--row-prev))
+                (cl-incf moved)
+                (when (eq before (point)) (setq moved 60))
+                (when (let ((post (reddigg-ui--current-post)))
+                        (and post (car (reddigg-ui--post-image-urls post))))
+                  (setq done t))))
+            (reddigg-ui--peek-follow)))
+        (unless done (message "reddigg: no more images"))))))
+
+(defun reddigg-ui--image-refit (&rest _)
+  "Re-fit the viewer and the pane after their windows change size."
+  (dolist (win (window-list nil 'no-minibuffer))
+    (with-current-buffer (window-buffer win)
+      (cond
+       ((and (derived-mode-p 'reddigg-ui-image-mode) reddigg-ui--img-fit)
+        ;; A frame move fires this with the same size: do not decode the
+        ;; picture again for nothing.
+        (let ((caps (reddigg-ui--image-caps win reddigg-ui--img-zoom
+                                           reddigg-ui--img-fit)))
+          (unless (equal caps reddigg-ui--img-caps)
+            (reddigg-ui--image-draw win))))
+       ((and (derived-mode-p 'reddigg-ui-peek-mode) reddigg-ui--peek-url)
+        (reddigg-ui--peek-draw reddigg-ui--peek-post reddigg-ui--peek-url nil win))))))
+
+(defvar reddigg-ui--refit-timer nil)
+
+(defun reddigg-ui--on-size-change (frame)
+  "Schedule a re-fit for FRAME's reddigg image windows."
+  (when (seq-some (lambda (w)
+                    (with-current-buffer (window-buffer w)
+                      (or (and (derived-mode-p 'reddigg-ui-image-mode) reddigg-ui--img-fit)
+                          (derived-mode-p 'reddigg-ui-peek-mode))))
+                  (window-list frame 'no-minibuffer))
+    (unless (and reddigg-ui--refit-timer (memq reddigg-ui--refit-timer timer-list))
+      (setq reddigg-ui--refit-timer
+            (run-with-idle-timer 0.25 nil
+                                 (lambda ()
+                                   (setq reddigg-ui--refit-timer nil)
+                                   (reddigg-ui--image-refit)))))))
+
+(add-hook 'window-size-change-functions #'reddigg-ui--on-size-change)
 
 ;;;; post page
 ;;
@@ -1072,10 +1997,29 @@ POST-FROM, when given, is the listing to walk with n/p."
       (unless (derived-mode-p 'reddigg-ui-post-mode) (reddigg-ui-post-mode))
       (setq reddigg-ui--from listing
             reddigg-ui--index index
-            reddigg-ui--path path)
+            reddigg-ui--path path
+            ;; The page is empty now: keys must not act on the post that
+            ;; was here before (its image, its comments, its counter).
+            reddigg-ui--post nil
+            reddigg-ui--prior nil
+            reddigg-ui--gal-urls nil
+            reddigg-ui--gal-index 0
+            reddigg-ui--gal-cell nil
+            reddigg-ui--gal-counter nil
+            header-line-format
+            (reddigg-ui--header
+             (or (and listing (buffer-live-p listing)
+                      (format "%s · post %s"
+                              (if (eq (buffer-local-value 'reddigg-ui--sub listing) :front)
+                                  "frontpage"
+                                (format "r/%s" (buffer-local-value 'reddigg-ui--sub listing)))
+                              (if index (1+ index) "?")))
+                 "reddigg")
+             (reddigg-ui--hint "q back" #'reddigg-ui-back)))
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (propertize "loading..." 'face 'reddigg-ui-meta))))
+    (reddigg-ui--select-page-window)
     (switch-to-buffer buf)
     (delete-other-windows)
     (with-current-buffer buf (setq reddigg-ui--restore config))
@@ -1118,6 +2062,89 @@ POST-FROM, when given, is the listing to walk with n/p."
       (setq s (concat s (propertize "│ " 'face (nth (% i 4) faces)))))
     s))
 
+;;;; the post's image (and its gallery)
+;;
+;; The post page shows one image, the first of a gallery, at the width
+;; of the window and never taller than `reddigg-ui-image-max-height' of
+;; it; a counter line under it says which of how many, and [ ] turn the
+;; page through the rest without leaving the post.  RET on the image (or
+;; on its counter) opens the full viewer there.
+
+(defun reddigg-ui--post-image-caps ()
+  "Pixel caps (WIDTH . HEIGHT) for the post's image in this window."
+  (let ((win (or (get-buffer-window (current-buffer) t) (selected-window))))
+    (cons (max 320 (window-body-width win t))
+          (max 240 (round (* reddigg-ui-image-max-height
+                             (window-body-height win t)))))))
+
+(defun reddigg-ui--gallery-label ()
+  "Text of the counter line under the post's image."
+  (let ((n (length reddigg-ui--gal-urls)))
+    (if (> n 1)
+        (format "%d/%d · RET view · [ ] cycle" (1+ reddigg-ui--gal-index) n)
+      "RET view")))
+
+(defun reddigg-ui--image-props ()
+  "Text properties making an image (or its counter) open the viewer."
+  (list 'reddigg-ui-image t 'mouse-face 'highlight
+        'help-echo "RET view · i peek"))
+
+(defun reddigg-ui--insert-post-image (post)
+  "Insert POST's first image and its counter line at point."
+  (setq reddigg-ui--gal-urls (reddigg-ui--post-image-urls post)
+        reddigg-ui--gal-index 0
+        reddigg-ui--gal-cell nil
+        reddigg-ui--gal-counter nil)
+  (when reddigg-ui--gal-urls
+    (let* ((cell (reddigg-ui--insert-cell 1 1 0))
+           (beg (plist-get cell :beg))
+           (caps (reddigg-ui--post-image-caps)))
+      (setq reddigg-ui--gal-cell cell)
+      (add-text-properties beg (1+ beg) (reddigg-ui--image-props))
+      (reddigg-ui--show-image-in-cell cell (nth 0 reddigg-ui--gal-urls) 1 t
+                                      :max-width (car caps) :max-height (cdr caps))
+      (insert "\n")
+      (let ((b (point)))
+        (insert (apply #'propertize (reddigg-ui--gallery-label)
+                       'face 'reddigg-ui-media (reddigg-ui--image-props)))
+        (setq reddigg-ui--gal-counter (copy-marker b)))
+      (insert "\n")
+      ;; The rest of a gallery is already being fetched as you look.
+      (when-let* ((next (nth 1 reddigg-ui--gal-urls)))
+        (reddigg-ui--prefetch next)))))
+
+(defun reddigg-ui--show-gallery ()
+  "Show the current gallery image and refresh the counter line."
+  (when (and reddigg-ui--gal-cell reddigg-ui--gal-urls)
+    (let ((caps (reddigg-ui--post-image-caps)))
+      (reddigg-ui--show-image-in-cell reddigg-ui--gal-cell
+                                      (nth reddigg-ui--gal-index reddigg-ui--gal-urls)
+                                      1 t :max-width (car caps) :max-height (cdr caps))
+      (when-let* ((n (length reddigg-ui--gal-urls))
+                  (next (nth (mod (1+ reddigg-ui--gal-index) n)
+                             reddigg-ui--gal-urls)))
+        (reddigg-ui--prefetch next)))
+    (when (and reddigg-ui--gal-counter (marker-buffer reddigg-ui--gal-counter))
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char reddigg-ui--gal-counter)
+          (delete-region (point) (line-end-position))
+          (insert (apply #'propertize (reddigg-ui--gallery-label)
+                         'face 'reddigg-ui-media (reddigg-ui--image-props))))))))
+
+(defun reddigg-ui--gallery-step (dir)
+  "Show the next (DIR 1) or previous (DIR -1) image of the gallery."
+  (unless reddigg-ui--gal-urls (user-error "No image in this post"))
+  (unless (> (length reddigg-ui--gal-urls) 1) (user-error "No gallery in this post"))
+  (setq reddigg-ui--gal-index
+        (mod (+ reddigg-ui--gal-index dir) (length reddigg-ui--gal-urls)))
+  (reddigg-ui--show-gallery))
+
+(defun reddigg-ui-gallery-next () "Next image of a gallery post." (interactive)
+  (reddigg-ui--gallery-step 1))
+(defun reddigg-ui-gallery-prev () "Previous image of a gallery post." (interactive)
+  (reddigg-ui--gallery-step -1))
+
 (defun reddigg-ui--post-header (post)
   "Header line for POST, with the walk position when there is one."
   (reddigg-ui--header
@@ -1129,7 +2156,10 @@ POST-FROM, when given, is the listing to walk with n/p."
                (format " · post %d/%d" (1+ reddigg-ui--index)
                        (length (buffer-local-value 'reddigg-ui--posts reddigg-ui--from)))
              ""))
-   "n/p posts · TAB fold · v play · q back"))
+   (concat (reddigg-ui--hint "n/p posts" #'reddigg-ui-walk-next) " · "
+           (reddigg-ui--hint "[ ] image" #'reddigg-ui-gallery-next) " · "
+           (reddigg-ui--hint "I view" #'reddigg-ui-view-image) " · "
+           (reddigg-ui--hint "q back" #'reddigg-ui-back))))
 
 (defun reddigg-ui--render-post (res)
   (let* ((post (gethash "data" (reddigg-ui--get-in res 0 "data" "children" 0)))
@@ -1158,10 +2188,7 @@ POST-FROM, when given, is the listing to walk with n/p."
     (let ((tag (reddigg-ui--media-tag post)))
       (when (and tag (reddigg-ui--video-url post))
         (insert (propertize (format "  [%s]  v to play" tag) 'face 'reddigg-ui-media) "\n")))
-    (dolist (url (reddigg-ui--post-image-urls post))
-      (let ((cell (reddigg-ui--insert-cell 1 1 0)))
-        (ignore cell)
-        (reddigg-ui--show-image-in-cell cell url 1 :max-width reddigg-ui-image-width)))
+    (reddigg-ui--insert-post-image post)
     (let ((text (gethash "selftext" post)))
       (when (and (stringp text) (not (string-empty-p text)))
         (insert "\n" (reddigg-ui--format-body text) "\n")))
@@ -1303,14 +2330,69 @@ POST-FROM, when given, is the listing to walk with n/p."
 
 ;;;; RET in a post
 
+(defun reddigg-ui--image-at-point-p ()
+  "Non-nil when point is on a post image or its counter line."
+  (and (get-text-property (point) 'reddigg-ui-image) t))
+
+(defun reddigg-ui--picture-at-point ()
+  "The (POST . URL) picture at point, or (POST . nil).
+An image URL at point wins over the post's own picture; the post's
+image cell and its counter mean the gallery image on show.  A link that
+is not an image gives no URL even when the post has a picture, because
+I must not go and show another one than the one you pointed at."
+  (let* ((post (reddigg-ui--current-post))
+         (url (thing-at-point 'url t)))
+    (cond
+     ((reddigg-ui--image-at-point-p)
+      (cons post (or (and (derived-mode-p 'reddigg-ui-post-mode)
+                          (nth reddigg-ui--gal-index reddigg-ui--gal-urls))
+                     (car (reddigg-ui--post-image-urls post)))))
+     ((and url (reddigg-ui--image-url-p url)) (cons post url))
+     ((null url) (cons post (car (reddigg-ui--post-image-urls post))))
+     (t (cons post nil)))))
+
+(defun reddigg-ui-view-image ()
+  "Open the picture here in the viewer.
+An image URL at point wins: that picture, with the post's other
+pictures after it.  On the post's image or its counter it is the
+gallery image being shown.  Anywhere else it is the picture of the post
+(or listing row) at point, so I works from any line of any reddigg
+buffer.  A link that is not an image is refused: RET opens it, v plays
+it."
+  (interactive)
+  (cond
+   ((derived-mode-p 'reddigg-ui-peek-mode) (reddigg-ui-peek-view))
+   (t
+    (let* ((here (reddigg-ui--picture-at-point))
+           (post (car here))
+           (picture (cdr here))
+           (url (thing-at-point 'url t)))
+      (cond
+       (picture (reddigg-ui--view-image post picture))
+       ((and url (not (reddigg-ui--image-url-p url)))
+        (user-error "%s is not an image (RET opens it, v plays video)"
+                    (truncate-string-to-width url 40 nil nil "…")))
+       ((null post) (user-error "No post here"))
+       (t (user-error "No image in this post")))))))
+
+(defun reddigg-ui-peek-image ()
+  "Peek this row's image in a side pane; in a post, view it instead.
+The post page already shows its image, so there the pane would only
+repeat it."
+  (interactive)
+  (if (derived-mode-p 'reddigg-ui-post-mode)
+      (reddigg-ui-view-image)
+    (reddigg-ui-peek)))
+
 (defun reddigg-ui-post-ret ()
-  "Follow a link at point, load more replies on a stub, else toggle the fold."
+  "View the image at point, follow a link, load more replies, or fold."
   (interactive)
   (let ((url (thing-at-point 'url t))
         (more (get-text-property (point) 'reddigg-ui-more)))
-    (cond (more (reddigg-ui--load-more))
+    (cond ((reddigg-ui--image-at-point-p) (reddigg-ui-view-image))
+          (more (reddigg-ui--load-more))
           (url (if (reddigg-ui--image-url-p url)
-                   (reddigg-ui--image-wide url)
+                   (reddigg-ui--view-image reddigg-ui--post url)
                  (browse-url url)))
           ((reddigg-ui--cmt-header) (reddigg-ui-fold))
           (t (user-error "Nothing here")))))
