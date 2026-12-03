@@ -51,6 +51,7 @@
 (defvar reddigg-ui--scope)
 (defvar reddigg-ui--after)
 (defvar reddigg-ui-limit)
+(defvar reddigg-ui-motion-keys)
 
 (declare-function reddigg-ui--age "reddigg-ui" (epoch))
 (declare-function reddigg-ui--animate "reddigg-ui" (img pos))
@@ -59,6 +60,7 @@
 (declare-function reddigg-ui--gallery-label "reddigg-ui" ())
 (declare-function reddigg-ui--gallery-urls "reddigg-ui" (post))
 (declare-function reddigg-ui--hints "reddigg-ui" (&rest pairs))
+(declare-function reddigg-ui--key "reddigg-ui" (command fallback))
 (declare-function reddigg-ui--image-caps "reddigg-ui" (win zoom fit))
 (declare-function reddigg-ui--image-context "reddigg-ui" (post &optional url))
 (declare-function reddigg-ui--image-entries "reddigg-ui" (post))
@@ -90,6 +92,8 @@
 (declare-function reddigg-ui-list-mode "reddigg-ui" ())
 (declare-function reddigg-ui-peek-mode "reddigg-ui" ())
 (declare-function reddigg-ui-post-mode "reddigg-ui" ())
+(declare-function reddigg-ui-save-image "reddigg-ui" (&optional every))
+(declare-function reddigg-ui-user-browse "reddigg-ui" ())
 (declare-function reddigg-ui-quit "reddigg-ui" ())
 
 (defun reddigg-ui-tests--require ()
@@ -415,6 +419,94 @@ post's own picture; a link that is not an image means none of them."
     (should (keymapp map))
     (should (eq (lookup-key map [header-line mouse-1]) #'ignore))
     (should (equal (substring-no-properties s) "q back"))))
+
+;;;; xah-fly-keys' motion letters
+;;
+;; Stand-in motions: the tests must run without xah-fly-keys loaded.
+
+(defconst reddigg-ui-tests-motions
+  '(("s" . end-of-line) ("h" . backward-char) ("g" . ignore)
+    ("t" . next-line) ("n" . forward-char))
+  "What the config's `reddigg-ui-motion-keys' roughly is.")
+
+(defun reddigg-ui-tests--binding (key)
+  "What runs on KEY here."
+  (lookup-key (current-local-map) (kbd key)))
+
+(ert-deftest reddigg-ui-tests-motion-letters-move ()
+  "A motion letter moves, and what the listing had on it moves aside."
+  (reddigg-ui-tests--require)
+  (let ((reddigg-ui-motion-keys reddigg-ui-tests-motions))
+    (with-temp-buffer
+      (reddigg-ui-list-mode)
+      (should (eq (reddigg-ui-tests--binding "s") 'end-of-line))
+      (should (eq (reddigg-ui-tests--binding "h") 'backward-char))
+      (should (eq (reddigg-ui-tests--binding "g") 'ignore))
+      (should (eq (reddigg-ui-tests--binding "t") 'next-line))
+      ;; capital if free, else M-letter: S sorts, so save goes to M-s
+      (should (eq (reddigg-ui-tests--binding "M-s") 'reddigg-ui-save-image))
+      (should (eq (reddigg-ui-tests--binding "M-h") 'reddigg-ui-home))
+      (should (eq (reddigg-ui-tests--binding "G") 'reddigg-ui-reload))
+      (should (eq (reddigg-ui-tests--binding "S") 'reddigg-ui-sort))
+      (should (eq (reddigg-ui-tests--binding "H") 'reddigg-ui-toggle-hide-seen))
+      (should (eq (reddigg-ui-tests--binding "T") 'reddigg-ui-scope))
+      (should (eq (reddigg-ui-tests--binding "o") 'reddigg-ui-browse))
+      (should (eq (reddigg-ui-tests--binding "w") 'reddigg-ui-copy-link)))))
+
+(ert-deftest reddigg-ui-tests-motion-capital-when-free ()
+  "A post page keeps S for saving: nothing else wants it there."
+  (reddigg-ui-tests--require)
+  (let ((reddigg-ui-motion-keys reddigg-ui-tests-motions))
+    (with-temp-buffer
+      (reddigg-ui-post-mode)
+      (should (eq (reddigg-ui-tests--binding "s") 'end-of-line))
+      (should (eq (reddigg-ui-tests--binding "S") 'reddigg-ui-save-image))
+      (should-not (reddigg-ui-tests--binding "M-s")))))
+
+(ert-deftest reddigg-ui-tests-motion-keeps-the-rows ()
+  "n/p stay the rows in a page, the pane's pictures; the viewer parts."
+  (reddigg-ui-tests--require)
+  (let ((reddigg-ui-motion-keys reddigg-ui-tests-motions))
+    (with-temp-buffer
+      (reddigg-ui-list-mode)
+      (should (eq (reddigg-ui-tests--binding "n") 'reddigg-ui-next))
+      (should (eq (reddigg-ui-tests--binding "p") 'reddigg-ui-prev)))
+    (with-temp-buffer
+      (reddigg-ui-peek-mode)
+      (should (eq (reddigg-ui-tests--binding "n") 'reddigg-ui-peek-next))
+      (should (eq (reddigg-ui-tests--binding "p") 'reddigg-ui-peek-prev))
+      (should (eq (reddigg-ui-tests--binding "S") 'reddigg-ui-save-image)))
+    (with-temp-buffer
+      (reddigg-ui-image-mode)
+      (should (eq (reddigg-ui-tests--binding "n") 'forward-char))
+      (should (eq (reddigg-ui-tests--binding "N") 'reddigg-ui-image-pan-right))
+      (should (eq (reddigg-ui-tests--binding "H") 'reddigg-ui-image-pan-left))
+      (should (eq (reddigg-ui-tests--binding "G") 'reddigg-ui-image-gif))
+      (should (eq (reddigg-ui-tests--binding "S") 'reddigg-ui-save-image))
+      (should (eq (reddigg-ui-tests--binding "f") 'reddigg-ui-image-fit)))))
+
+(ert-deftest reddigg-ui-tests-motion-off-keeps-the-pages ()
+  "An Emacs without xah-fly-keys keeps every page its own keys."
+  (reddigg-ui-tests--require)
+  (let ((reddigg-ui-motion-keys nil))
+    (with-temp-buffer
+      (reddigg-ui-list-mode)
+      (should (eq (reddigg-ui-tests--binding "s") 'reddigg-ui-save-image))
+      (should (eq (reddigg-ui-tests--binding "h") 'reddigg-ui-home))
+      (should (eq (reddigg-ui-tests--binding "g") 'reddigg-ui-reload))
+      (should-not (reddigg-ui-tests--binding "M-s")))))
+
+(ert-deftest reddigg-ui-tests-key-shows-the-displaced-key ()
+  "The header line reads the key off the map, not a label written once."
+  (reddigg-ui-tests--require)
+  (let ((reddigg-ui-motion-keys reddigg-ui-tests-motions))
+    (with-temp-buffer
+      (reddigg-ui-list-mode)
+      (should (equal (reddigg-ui--key #'reddigg-ui-save-image "s") "M-s")))
+    (with-temp-buffer
+      (reddigg-ui-post-mode)
+      (should (equal (reddigg-ui--key #'reddigg-ui-save-image "s") "S"))
+      (should (equal (reddigg-ui--key #'reddigg-ui-user-browse "x") "x")))))
 
 (ert-deftest reddigg-ui-tests-animate-non-image ()
   "Anything that is not an image passes through untouched."

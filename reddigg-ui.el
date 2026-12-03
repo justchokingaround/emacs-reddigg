@@ -31,31 +31,35 @@
 ;; from reddit's CDN (the signed preview URLs work without the tab, no
 ;; server action needed) and are cached on disk.
 ;;
-;; Keys -- n/p next/previous row (with the pane open: the next row that
-;; has a picture; t/c stay xah's line motion), RET open, q or l back
-;; (closes the pane first), g reload, h home, v play the video in mpv,
+;; Keys -- xah-fly-keys' motion letters always move here ("xah-fly-keys'
+;; motion letters" below): h n g r d s t c do what the config's
+;; `reddigg-ui-motion-keys' says, and what a page had on one of them
+;; moves to its capital, else M-letter.  n/p next/previous row (with the
+;; pane open: the next row that has a picture), RET open, q or l back
+;; (closes the pane first), G reload, M-h home, v play the video in mpv,
 ;; V save that video, o browser, w copy the reddit link (in a post, of
-;; the comment at point), W copy the picture's URL, s save the picture,
-;; u the author's page, U the page of a user you name, i peek the image,
-;; I view it, ? keys.  Listing: S sort (s saves), T scope, > more posts,
-;; H hide seen.  Post: TAB folds a comment thread, S-TAB unfolds/refolds
-;; all, [ ] walk a gallery, RET views the image at point, loads "+N more
-;; replies" or follows a link, n/p walk the posts of the listing.  I
-;; views the picture at point from anywhere (an image cell, an image URL
-;; in a comment, a row); Viewer: arrows image, f fit or natural size
-;; (natural fetches the original), +/- zoom, 0 reset, c/t/h/n pan, g gif
-;; play/pause, o browser, w the post's link, W the picture's URL, s save
-;; it, v mpv, q puts the frame back.  User page: a listing of their
-;; submitted posts, t switches to their comments, O opens the profile in
-;; the browser.  Mouse: click a row, a thumbnail, a link, an author or a
-;; header hint.
+;; the comment at point), W copy the picture's URL, S save the picture
+;; (M-s in a listing, where S sorts), u the author's page, U the page
+;; of a user you name, i peek the image, I view it, ? keys.  Listing: S
+;; sort, T scope, > more posts, H hide seen.  Post: TAB folds a comment
+;; thread, S-TAB unfolds/refolds all, [ ] walk a gallery, RET views the
+;; image at point, loads "+N more replies" or follows a link, n/p walk
+;; the posts of the listing.  I views the picture at point from anywhere
+;; (an image cell, an image URL in a comment, a row); Viewer: arrows
+;; image, f fit or natural size (natural fetches the original), +/- zoom,
+;; 0 reset, H/N/C/T pan, G gif play/pause, o browser, w the post's link,
+;; W the picture's URL, S save it, v mpv, q puts the frame back.  User
+;; page: a listing of their submitted posts, M-t switches to their
+;; comments, O opens the profile in the browser.  Mouse: click a row, a
+;; thumbnail, a link, an author or a header hint.
 ;;
-;; Saving -- s asks for a path (prefilled under `reddigg-ui-save-image-dir')
-;; and writes the ORIGINAL behind the preview on screen, so the file is
-;; not the 1080 ladder.  C-u s saves every picture of the post into one
-;; directory.  V does the same for the video through yt-dlp on reddit's
-;; DASH manifest, sound included (the HLS playlist answers 403 and the
-;; CMAF `fallback_url' has no audio track).
+;; Saving -- S (M-s in a listing) asks for a path (prefilled under
+;; `reddigg-ui-save-image-dir') and writes the ORIGINAL behind the
+;; preview on screen, so the file is not the 1080 ladder.  C-u S saves
+;; every picture of the post into one directory.  V does the same for
+;; the video through yt-dlp on reddit's DASH manifest, sound included
+;; (the HLS playlist answers 403 and the CMAF `fallback_url' has no
+;; audio track).
 ;;
 ;; Users -- the author on a row, in a post header, on a comment or in the
 ;; viewer opens as a listing: /user/NAME/submitted.json, or /comments.json
@@ -659,7 +663,9 @@ any window, and an animated item still gets its gif."
 ;;;; modes and keys
 ;;
 ;; n/p step rows (elfeed's letters); t/c stay xah-fly's next/previous
-;; line, so text still moves the way it does everywhere else.
+;; line, so text still moves the way it does everywhere else.  The maps
+;; below are the pages' own; xah's motion letters are put over them by
+;; `reddigg-ui--apply-motion-keys' ("xah-fly-keys' motion letters").
 
 ;; The maps are `defvar'd empty and filled by the `define-key' calls
 ;; below: a reload then rebinds keys in the existing map objects.  (A
@@ -704,6 +710,19 @@ any window, and an animated item still gets its gif."
   "Join LABEL, COMMAND pairs into one header line string."
   (mapconcat (lambda (p) (reddigg-ui--hint (car p) (cdr p))) pairs " · "))
 
+(defun reddigg-ui--key (command fallback)
+  "Key that runs COMMAND in this page, as a string, or FALLBACK.
+Read off the local map, so a key `reddigg-ui-motion-keys' pushed off
+its letter shows where it went."
+  (or (ignore-errors
+        (when-let* ((keys (where-is-internal command (list (current-local-map)) t)))
+          (key-description keys)))
+      fallback))
+
+(defun reddigg-ui--save-label ()
+  "Header line label for saving a picture, with the key it has in this page."
+  (concat (reddigg-ui--key #'reddigg-ui-save-image "s") " save"))
+
 (defun reddigg-ui--header (left &optional right)
   "Header line text: LEFT, then RIGHT pinned to the right edge."
   (concat " " (propertize left 'face 'reddigg-ui-header)
@@ -714,10 +733,14 @@ any window, and an animated item still gets its gif."
                       (propertize right 'face 'reddigg-ui-header-dim))))))
 
 (define-derived-mode reddigg-ui-mode special-mode "reddigg"
-  "Base mode of the reddigg pages."
+  "Base mode of the reddigg pages.
+The header line shows the keys of this page, each read off its map:
+xah-fly-keys' motion letters always move, and what a page had on one
+of them sits on its capital, else M-letter (`reddigg-ui-motion-keys')."
   (setq-local truncate-lines nil
               buffer-undo-list t
               revert-buffer-function (lambda (&rest _) (reddigg-ui-reload)))
+  (add-hook 'after-change-major-mode-hook #'reddigg-ui--apply-motion-keys nil t)
   (visual-line-mode 1))
 
 (define-derived-mode reddigg-ui-home-mode reddigg-ui-mode "reddigg-home"
@@ -749,6 +772,107 @@ any window, and an animated item still gets its gif."
 (define-key reddigg-ui-post-mode-map "[" #'reddigg-ui-gallery-prev)
 (define-key reddigg-ui-post-mode-map "]" #'reddigg-ui-gallery-next)
 (define-key reddigg-ui-post-mode-map (kbd "<mouse-1>") #'reddigg-ui--mouse-open)
+
+;;;; xah-fly-keys' motion letters
+;;
+;; A modal editor's motion letters were motions only where a page did
+;; not bind the letter itself: s saved a picture, h went home, g
+;; reloaded, and the same letter moved on one page and did something
+;; else on the next.  `reddigg-ui-motion-keys', set in the config from
+;; xah's command map (the ruffle `grout-motion-keys' plays for grout
+;; pages), makes those letters always move, and what a page had on them
+;; moves to their capital, else M-letter: save leaves s for M-s where S
+;; sorts (it keeps S in a post, where nothing else wants it), home
+;; leaves h for M-h (H hides seen), reload leaves g for G, a user
+;; page's t for M-t (T is scope).  The viewer keeps no exception: its
+;; panning H/N/C/T, the gif G, save S.
+;;
+;; n and p stay the pages' own (`reddigg-ui-own-motion-keys'): the rows
+;; step on them, a row having no columns to move through, and xah's p
+;; is `kill-word', not a motion.  nil `reddigg-ui-motion-keys' (an
+;; Emacs without xah-fly-keys) leaves every page its own keys.
+
+(defcustom reddigg-ui-motion-keys nil
+  "Keys that always move in the reddigg pages, over the page's own binding.
+An alist of (KEY . COMMAND), KEY as for `kbd', or a function of no
+argument returning one, called as each page starts; nil leaves every
+page its own keys.  What a page bound on such a key moves to its
+capital, else to M-KEY, and the header line shows where."
+  :type '(choice (const :tag "Off" nil)
+                 (alist :key-type string :value-type function)
+                 function)
+  :group 'reddigg-ui)
+
+(defvar reddigg-ui-own-motion-keys '((reddigg-ui-mode . ("n" "p"))
+                                     (reddigg-ui-peek-mode . ("n" "p")))
+  "Alist (MAJOR-MODE . KEYS): motion keys a page keeps for itself.
+The listings step rows on n/p, a row having no columns to move
+through, and the pane steps its pictures; elsewhere they are motions
+like the rest, and what the page had on them moves.")
+
+(defun reddigg-ui--motion-keys ()
+  "The page's `reddigg-ui-motion-keys', less the keys it keeps itself."
+  (let ((keys (if (functionp reddigg-ui-motion-keys)
+                  (funcall reddigg-ui-motion-keys)
+                reddigg-ui-motion-keys)))
+    (seq-remove (lambda (pair)
+                  (seq-some (lambda (entry)
+                              (and (derived-mode-p (car entry))
+                                   (member (car pair) (cdr entry))))
+                            reddigg-ui-own-motion-keys))
+                keys)))
+
+(defun reddigg-ui--displaced-key (key map)
+  "Key in MAP to give KEY's command instead: its capital, else M-KEY."
+  (let ((capital (upcase key)))
+    (seq-find (lambda (candidate) (null (lookup-key map (kbd candidate))))
+              (delq nil (list (and (not (equal capital key)) capital)
+                              (concat "M-" key))))))
+
+(defun reddigg-ui--other-key-p (command map keys)
+  "Non-nil if COMMAND has a key in MAP other than the ones in KEYS.
+KEYS are vectors; mouse events don't count."
+  (seq-some (lambda (key)
+              (not (or (member key keys)
+                       (string-match-p "mouse\\|wheel" (key-description key)))))
+            (where-is-internal command (list map))))
+
+(defun reddigg-ui--motion-keymap (base motion-keys)
+  "Keymap over BASE giving MOTION-KEYS, (KEY . COMMAND), to motion.
+What BASE had on those keys moves as `reddigg-ui--displaced-key' says."
+  (let ((map (make-sparse-keymap))
+        (keys (mapcar (lambda (pair) (kbd (car pair))) motion-keys)))
+    (set-keymap-parent map base)
+    (dolist (pair motion-keys)
+      (define-key map (kbd (car pair)) (cdr pair)))
+    (dolist (pair motion-keys)
+      (let ((key (kbd (car pair)))
+            (old (lookup-key base (kbd (car pair)))))
+        (when (and (symbolp old) (commandp old)
+                   (not (eq old (cdr pair)))
+                   (not (rassq old motion-keys))
+                   ;; special-mode's own (q `quit-window'), not the page's.
+                   (not (eq old (lookup-key special-mode-map key)))
+                   (not (reddigg-ui--other-key-p old map keys)))
+          (when-let* ((free (reddigg-ui--displaced-key (car pair) map)))
+            (define-key map (kbd free) old)))))
+    map))
+
+(defvar-local reddigg-ui--motion-base nil
+  "The page's own map, under `reddigg-ui--motion-keymap's.")
+
+(defun reddigg-ui--page-mode-p ()
+  "Non-nil if the current buffer is one of the reddigg pages."
+  (derived-mode-p 'reddigg-ui-mode 'reddigg-ui-image-mode 'reddigg-ui-peek-mode))
+
+(defun reddigg-ui--apply-motion-keys ()
+  "Put `reddigg-ui-motion-keys' over the page's map.
+Again in the same page, over its own map still, not the last result."
+  (when (and (reddigg-ui--page-mode-p) reddigg-ui-motion-keys)
+    (let* ((base (or reddigg-ui--motion-base (current-local-map)))
+           (motion (reddigg-ui--motion-keys)))
+      (setq reddigg-ui--motion-base base)
+      (use-local-map (reddigg-ui--motion-keymap base motion)))))
 
 ;;;; mouse
 ;;
@@ -968,7 +1092,8 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
             (reddigg-ui--header (format "reddit · %d subs" (length subs))
                                 (reddigg-ui--hints (cons "RET open" #'reddigg-ui-home-open)
                                                    (cons "o sub" #'reddigg-ui-goto-sub)
-                                                   (cons "g refresh"
+                                                   (cons (concat (reddigg-ui--key #'reddigg-ui-reload "g")
+                                                                 " refresh")
                                                          (lambda () (interactive) (reddigg-ui-home t))))))
       (dolist (p reddigg-ui-pinned)
         (reddigg-ui--insert-home-row p (concat "r/" p) "  pinned" nil))
@@ -1213,8 +1338,9 @@ for the next idle moment."
                        (length reddigg-ui--posts)
                        (if (eq reddigg-ui--tab 'comments) "comments" "posts"))
                (reddigg-ui--hints (cons "RET open" #'reddigg-ui-user-ret)
-                                  (cons (if (eq reddigg-ui--tab 'comments)
-                                            "t submitted" "t comments")
+                                  (cons (concat (reddigg-ui--key #'reddigg-ui-user-tab "t")
+                                                (if (eq reddigg-ui--tab 'comments)
+                                                    " submitted" " comments"))
                                         #'reddigg-ui-user-tab)
                                   (cons "S sort" #'reddigg-ui-sort)
                                   (cons "T scope" #'reddigg-ui-scope)
@@ -1231,13 +1357,15 @@ for the next idle moment."
                                     (cons "RET open" #'reddigg-ui-list-open)
                                     (cons "i peek" #'reddigg-ui-peek-image)
                                     (cons "I view" #'reddigg-ui-view-image)
-                                    (cons "s save" #'reddigg-ui-save-image)
+                                    (cons (reddigg-ui--save-label)
+                                          #'reddigg-ui-save-image)
                                     (cons "H show seen" #'reddigg-ui-toggle-hide-seen))
                (reddigg-ui--hints (cons "n/p" #'reddigg-ui-next)
                                   (cons "RET open" #'reddigg-ui-list-open)
                                   (cons "i peek" #'reddigg-ui-peek-image)
                                   (cons "I view" #'reddigg-ui-view-image)
-                                  (cons "s save" #'reddigg-ui-save-image)
+                                  (cons (reddigg-ui--save-label)
+                                        #'reddigg-ui-save-image)
                                   (cons "S sort" #'reddigg-ui-sort)
                                   (cons "T scope" #'reddigg-ui-scope))))))
     (goto-char (point-min))
@@ -2048,8 +2176,12 @@ A nil IMG means the bytes could not be decoded: say so in its place."
      (concat (reddigg-ui--hint "< > image" #'reddigg-ui-image-next) " · "
              (reddigg-ui--hint "f fit/natural" #'reddigg-ui-image-fit) " · "
              (reddigg-ui--hint "+/- zoom" #'reddigg-ui-image-zoom) " · "
-             (reddigg-ui--hint "c t h n pan") " · "
-             (reddigg-ui--hint "s save" #'reddigg-ui-save-image) " · "
+             (reddigg-ui--hint (format "%s %s %s %s pan"
+                                       (reddigg-ui--key #'reddigg-ui-image-pan-left "h")
+                                       (reddigg-ui--key #'reddigg-ui-image-pan-right "n")
+                                       (reddigg-ui--key #'reddigg-ui-image-pan-up "c")
+                                       (reddigg-ui--key #'reddigg-ui-image-pan-down "t"))) " · "
+             (reddigg-ui--hint (reddigg-ui--save-label) #'reddigg-ui-save-image) " · "
              (reddigg-ui--hint "w link" #'reddigg-ui-image-copy-post) " · "
              (reddigg-ui--hint "DEL back" #'reddigg-ui-image-back) " · "
              (reddigg-ui--hint "q quit" #'reddigg-ui-quit)))))
@@ -2270,7 +2402,8 @@ then that URL is all there is."
               ;; Panning is `image-mode''s scrolling, and its window
               ;; bookkeeping starts out `t' meaning "not set up"; it
               ;; wants a list here (this mode is not `image-mode').
-              image-mode-winprops-alist nil))
+              image-mode-winprops-alist nil)
+  (add-hook 'after-change-major-mode-hook #'reddigg-ui--apply-motion-keys nil t))
 
 ;;;; the peek pane
 ;;
@@ -2337,7 +2470,7 @@ buffer-local variables, so it must be set after the mode runs."
              (truncate-string-to-width title 48 nil nil "…")
              (if (> total 1) (format " · %d images" total) ""))
      (concat (reddigg-ui--hint "RET view" #'reddigg-ui-peek-view) " · "
-             (reddigg-ui--hint "s save" #'reddigg-ui-save-image) " · "
+             (reddigg-ui--hint (reddigg-ui--save-label) #'reddigg-ui-save-image) " · "
              (reddigg-ui--hint "DEL close" #'reddigg-ui-peek-close) " · "
              (reddigg-ui--hint "q quit" #'reddigg-ui-quit)))))
 
@@ -2416,7 +2549,8 @@ buffer instead of from here."
   (setq-local truncate-lines nil
               cursor-type nil
               buffer-undo-list t
-              mode-line-format nil))
+              mode-line-format nil)
+  (add-hook 'after-change-major-mode-hook #'reddigg-ui--apply-motion-keys nil t))
 
 (defun reddigg-ui-peek-next () "Peek the next image of the listing." (interactive)
   (reddigg-ui--peek-step 1))
@@ -2678,7 +2812,7 @@ POST-FROM, when given, is the listing to walk with n/p."
    (concat (reddigg-ui--hint "n/p posts" #'reddigg-ui-walk-next) " · "
            (reddigg-ui--hint "[ ] image" #'reddigg-ui-gallery-next) " · "
            (reddigg-ui--hint "I view" #'reddigg-ui-view-image) " · "
-           (reddigg-ui--hint "s save" #'reddigg-ui-save-image) " · "
+           (reddigg-ui--hint (reddigg-ui--save-label) #'reddigg-ui-save-image) " · "
            (reddigg-ui--hint "DEL back" #'reddigg-ui-back) " · "
            (reddigg-ui--hint "q quit" #'reddigg-ui-quit))))
 

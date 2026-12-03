@@ -207,14 +207,24 @@ For a complete Reddit client, see [[https://github.com/ahungry/md4rd][md4rd]].
 
 The fork in this repository replaces the org buffers with modeless pages of its own:
 home, a listing (a sub, the front page or a user), a post with its comments, a peek pane
-and a full-frame image viewer.  ~reddigg-ui.el~'s Commentary lists every key; the ones
-the sections above do not cover:
+and a full-frame image viewer.  ~reddigg-ui.el~'s Commentary lists every key, and each
+page's header line shows the ones that page has; the ones the sections above do not
+cover:
 
+- ~n~/~p~: next/previous row (with the pane open, the next row that has a picture).  On a
+  post page they walk the posts of the listing it came from.
+- ~xah-fly-keys' motion letters always move~: with ~reddigg-ui-motion-keys~ set, a page's
+  own action on one of those letters moves to the letter's capital, else to ~M-letter~.
+  What the config that sets it gets: ~s~ ends the row (it was save, now ~M-s~ where ~S~
+  sorts, ~S~ elsewhere), ~h~ moves (home is ~M-h~), ~g~ moves (reload is ~G~), ~t~ moves
+  (a user page's ~t~ is ~M-t~).  The viewer keeps no exception: ~H~ ~N~ ~C~ ~T~ pan, ~G~
+  plays the gif, ~S~ saves.  Without ~reddigg-ui-motion-keys~ (an Emacs with no
+  xah-fly-keys) every page keeps the letters above.
 - ~w~: copy the post's reddit link.  In a post, on a comment, it copies that comment's link.
 - ~W~: copy the URL of the picture here.
-- ~s~: save the picture here (its original, not the preview on screen).  ~C-u s~ saves every
-  picture of the post into one directory.  The prompt starts in ~reddigg-ui-save-image-dir~
-  (=~/pix/reddit/=).
+- ~s~ (~M-s~ in a listing, where ~S~ sorts): save the picture here (its original, not the
+  preview on screen).  ~C-u~ with it saves every picture of the post into one directory.
+  The prompt starts in ~reddigg-ui-save-image-dir~ (=~/pix/reddit/=).
 - ~V~: save the video with ~yt-dlp~ as mp4 with sound, prompted in
   ~reddigg-ui-save-video-dir~ (=~/vids/reddit/=).  The download goes to reddit's DASH
   manifest, which works where the HLS playlist answers 403.
