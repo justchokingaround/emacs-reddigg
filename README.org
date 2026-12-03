@@ -202,3 +202,27 @@ The userscript reads the CSRF token and username from the Reddit page.
 Keep the Reddit tab open and logged in while you use ~reddigg~.
 
 For a complete Reddit client, see [[https://github.com/ahungry/md4rd][md4rd]].
+
+* The reader interface (reddigg-ui.el)
+
+The fork in this repository replaces the org buffers with modeless pages of its own:
+home, a listing (a sub, the front page or a user), a post with its comments, a peek pane
+and a full-frame image viewer.  ~reddigg-ui.el~'s Commentary lists every key; the ones
+the sections above do not cover:
+
+- ~w~: copy the post's reddit link.  In a post, on a comment, it copies that comment's link.
+- ~W~: copy the URL of the picture here.
+- ~s~: save the picture here (its original, not the preview on screen).  ~C-u s~ saves every
+  picture of the post into one directory.  The prompt starts in ~reddigg-ui-save-image-dir~
+  (=~/pix/reddit/=).
+- ~V~: save the video with ~yt-dlp~ as mp4 with sound, prompted in
+  ~reddigg-ui-save-video-dir~ (=~/vids/reddit/=).  The download goes to reddit's DASH
+  manifest, which works where the HLS playlist answers 403.
+- Files are named after the post: =<title> [<post id>].<ext>=, gallery pictures get
+  =-1=, =-2=...= and anything a file manager dislikes becomes a space.
+- ~u~: open the author's page of the post or comment at point.  A click on the ~u/name=
+  does the same, ~U~ asks for a user name.
+- A user page (~*reddigg: u/NAME*~) lists their submitted posts; ~t~ switches to their
+  comments, ~O~ opens the profile in the browser.  ~S~ and ~T~ sort and scope it like a
+  sub's listing.
+- ~S~ sorts a listing and ~T~ sets the scope (top and controversial).

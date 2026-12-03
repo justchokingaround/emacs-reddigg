@@ -34,16 +34,36 @@
 ;; Keys -- n/p next/previous row (with the pane open: the next row that
 ;; has a picture; t/c stay xah's line motion), RET open, q or l back
 ;; (closes the pane first), g reload, h home, v play the video in mpv,
-;; o browser, w copy the reddit link, i peek the image, I view it, ?
-;; keys.  Listing: s sort, T scope, > more posts, H hide seen.  Post:
-;; TAB folds a comment thread, S-TAB unfolds/refolds all, [ ] walk a
-;; gallery, RET views the image at point, loads "+N more replies" or
-;; follows a link, n/p walk the posts of the listing.  I views the
-;; picture at point from anywhere (an image cell, an image URL in a
-;; comment, a row); Viewer: arrows image, f fit or natural size (natural
-;; fetches the original), +/- zoom, 0 reset, c/t/h/n pan, g gif
-;; play/pause, o browser, w copy, v mpv, q puts the frame back.  Mouse:
-;; click a row, a thumbnail, a link or a header hint.
+;; V save that video, o browser, w copy the reddit link (in a post, of
+;; the comment at point), W copy the picture's URL, s save the picture,
+;; u the author's page, U the page of a user you name, i peek the image,
+;; I view it, ? keys.  Listing: S sort (s saves), T scope, > more posts,
+;; H hide seen.  Post: TAB folds a comment thread, S-TAB unfolds/refolds
+;; all, [ ] walk a gallery, RET views the image at point, loads "+N more
+;; replies" or follows a link, n/p walk the posts of the listing.  I
+;; views the picture at point from anywhere (an image cell, an image URL
+;; in a comment, a row); Viewer: arrows image, f fit or natural size
+;; (natural fetches the original), +/- zoom, 0 reset, c/t/h/n pan, g gif
+;; play/pause, o browser, w the post's link, W the picture's URL, s save
+;; it, v mpv, q puts the frame back.  User page: a listing of their
+;; submitted posts, t switches to their comments, O opens the profile in
+;; the browser.  Mouse: click a row, a thumbnail, a link, an author or a
+;; header hint.
+;;
+;; Saving -- s asks for a path (prefilled under `reddigg-ui-save-image-dir')
+;; and writes the ORIGINAL behind the preview on screen, so the file is
+;; not the 1080 ladder.  C-u s saves every picture of the post into one
+;; directory.  V does the same for the video through yt-dlp on reddit's
+;; DASH manifest, sound included (the HLS playlist answers 403 and the
+;; CMAF `fallback_url' has no audio track).
+;;
+;; Users -- the author on a row, in a post header, on a comment or in the
+;; viewer opens as a listing: /user/NAME/submitted.json, or /comments.json
+;; with t.  User listings take `?sort=' and `?t=' as QUERY parameters,
+;; unlike a sub's (which needs a `/top.json' path segment).  Their
+;; children are mixed kinds, so comments get a row of their own (the body
+;; as the title, the thread it answers as the meta) and RET opens that
+;; thread.
 ;;
 ;; Read state: opened posts and every comment shown are written to
 ;; `reddigg-ui-seen-file'; seen posts are dimmed in listings (H hides
@@ -51,7 +71,7 @@
 ;; start with a *.
 ;;
 ;; Not here yet (see the notes file): voting, replying, editing,
-;; submitting, search, user pages, saved, inbox.  Row thumbnails are
+;; submitting, search, saved, inbox.  Row thumbnails are
 ;; still images even for gifs (an animated strip of forty gifs is a
 ;; redisplay cost nobody wants); the gif animates in the post, the pane
 ;; and the viewer.
@@ -128,6 +148,18 @@ times the screen, so it is only used when there is no preview at all."
 (defcustom reddigg-ui-player-function #'reddigg-ui--mpv
   "Function called with a URL to play a video."
   :type 'function)
+
+(defcustom reddigg-ui-save-image-dir "~/pix/reddit/"
+  "Directory the prompt for saving a picture starts in."
+  :type 'directory)
+
+(defcustom reddigg-ui-save-video-dir "~/vids/reddit/"
+  "Directory the prompt for saving a video starts in."
+  :type 'directory)
+
+(defcustom reddigg-ui-yt-dlp "yt-dlp"
+  "Program that downloads a video for `reddigg-ui-save-video'."
+  :type 'string)
 
 ;;;; faces
 ;;
@@ -613,7 +645,7 @@ any window, and an animated item still gets its gif."
 (defvar-local reddigg-ui--post nil "The post hash table of this page.")
 (defvar-local reddigg-ui--from nil "The listing buffer this post came from.")
 (defvar-local reddigg-ui--index nil "Position of the post in its listing.")
-(defvar-local reddigg-ui--restore nil "Window configuration to put back on q.")
+(defvar-local reddigg-ui--restore nil "Window configuration to put back on DEL.")
 (put 'reddigg-ui--restore 'permanent-local t)
 (defvar-local reddigg-ui--new-ids nil "Ids collected while rendering, marked seen at the end.")
 (defvar-local reddigg-ui--path nil "Reddit permalink this post page shows.")
@@ -640,7 +672,7 @@ any window, and an animated item still gets its gif."
 
 (define-key reddigg-ui-mode-map "n" #'reddigg-ui-next)
 (define-key reddigg-ui-mode-map "p" #'reddigg-ui-prev)
-(define-key reddigg-ui-mode-map "q" #'reddigg-ui-back)
+(define-key reddigg-ui-mode-map "q" #'reddigg-ui-quit)
 (define-key reddigg-ui-mode-map "l" #'reddigg-ui-back)
 (define-key reddigg-ui-mode-map (kbd "DEL") #'reddigg-ui-back)
 (define-key reddigg-ui-mode-map (kbd "<delete>") #'reddigg-ui-back)
@@ -649,6 +681,11 @@ any window, and an animated item still gets its gif."
 (define-key reddigg-ui-mode-map "v" #'reddigg-ui-play)
 (define-key reddigg-ui-mode-map "o" #'reddigg-ui-browse)
 (define-key reddigg-ui-mode-map "w" #'reddigg-ui-copy-link)
+(define-key reddigg-ui-mode-map "W" #'reddigg-ui-copy-media-link)
+(define-key reddigg-ui-mode-map "s" #'reddigg-ui-save-image)
+(define-key reddigg-ui-mode-map "V" #'reddigg-ui-save-video)
+(define-key reddigg-ui-mode-map "u" #'reddigg-ui-user-at-point)
+(define-key reddigg-ui-mode-map "U" #'reddigg-ui-user)
 (define-key reddigg-ui-mode-map "i" #'reddigg-ui-peek-image)
 (define-key reddigg-ui-mode-map "I" #'reddigg-ui-view-image)
 (define-key reddigg-ui-mode-map (kbd "<mouse-1>") #'reddigg-ui--mouse-open)
@@ -688,6 +725,8 @@ any window, and an animated item still gets its gif."
 (define-derived-mode reddigg-ui-list-mode reddigg-ui-mode "reddigg-list"
   "A sub's posts."
   (add-hook 'post-command-hook #'reddigg-ui--peek-follow-command nil t))
+(define-derived-mode reddigg-ui-user-mode reddigg-ui-list-mode "reddigg-user"
+  "A user's submitted posts or their comments.")
 (define-derived-mode reddigg-ui-post-mode reddigg-ui-mode "reddigg-post"
   "A post with its comments."
   (goto-address-mode 1))
@@ -695,11 +734,14 @@ any window, and an animated item still gets its gif."
 (define-key reddigg-ui-home-mode-map (kbd "RET") #'reddigg-ui-home-open)
 (define-key reddigg-ui-home-mode-map "o" #'reddigg-ui-goto-sub)
 (define-key reddigg-ui-list-mode-map (kbd "RET") #'reddigg-ui-list-open)
-(define-key reddigg-ui-list-mode-map "s" #'reddigg-ui-sort)
+(define-key reddigg-ui-list-mode-map "S" #'reddigg-ui-sort)
 (define-key reddigg-ui-list-mode-map "T" #'reddigg-ui-scope)
 (define-key reddigg-ui-list-mode-map ">" #'reddigg-ui-more-posts)
 (define-key reddigg-ui-list-mode-map "H" #'reddigg-ui-toggle-hide-seen)
 (define-key reddigg-ui-list-mode-map "o" #'reddigg-ui-browse)
+(define-key reddigg-ui-user-mode-map (kbd "RET") #'reddigg-ui-user-ret)
+(define-key reddigg-ui-user-mode-map "t" #'reddigg-ui-user-tab)
+(define-key reddigg-ui-user-mode-map "O" #'reddigg-ui-user-browse)
 (define-key reddigg-ui-post-mode-map (kbd "RET") #'reddigg-ui-post-ret)
 (define-key reddigg-ui-post-mode-map (kbd "TAB") #'reddigg-ui-fold)
 (define-key reddigg-ui-post-mode-map (kbd "<tab>") #'reddigg-ui-fold)
@@ -808,6 +850,54 @@ any window, and an animated item still gets its gif."
       (set-buffer (window-buffer (selected-window)))))
    (t (quit-window t))))
 
+;;;; quitting
+;;
+;; q leaves reddigg altogether: every page buffer, the pane and the
+;; viewer go, and the frame is put back the way it was before reddigg
+;; was entered.  DEL is the one-level back (`reddigg-ui-back', close
+;; the pane, back from the viewer to the post): browsing reddit means
+;; going in and out often, and going out should not mean walking back
+;; up the levels first.
+
+(defvar reddigg-ui--entry-config nil
+  "Frame as it was before reddigg was entered.
+`reddigg-ui-quit' puts it back; nil while reddigg is not on screen.")
+
+(defun reddigg-ui--page-buffers ()
+  "Every live reddigg buffer: the pages, the pane and the viewer."
+  (seq-filter (lambda (buf)
+                (with-current-buffer buf
+                  (derived-mode-p 'reddigg-ui-mode 'reddigg-ui-image-mode
+                                  'reddigg-ui-peek-mode)))
+              (buffer-list)))
+
+(defun reddigg-ui--note-entry ()
+  "Remember the frame, unless reddigg is already on screen.
+Called by the entry commands, so going home or opening a sub inside
+reddigg keeps the frame from before the whole visit."
+  (unless (reddigg-ui--page-buffers)
+    (setq reddigg-ui--entry-config (current-window-configuration))))
+
+(defun reddigg-ui-quit ()
+  "Leave reddigg: kill its buffers and put the frame back as it was."
+  (interactive)
+  (let ((config reddigg-ui--entry-config)
+        (buffers (reddigg-ui--page-buffers)))
+    (setq reddigg-ui--entry-config nil)
+    (unless (and config (ignore-errors (set-window-configuration config) t))
+      ;; No frame to go back to (reddigg was opened in a frame of its
+      ;; own, or the windows changed under us): drop the pane's side
+      ;; window and leave this one on a buffer reddigg did not make.
+      (reddigg-ui-peek-close)
+      (switch-to-buffer
+       (or (seq-find (lambda (buf)
+                       (and (not (memq buf buffers))
+                            (not (string-prefix-p " " (buffer-name buf)))))
+                     (buffer-list))
+           (get-buffer-create "*scratch*"))))
+    (dolist (buf buffers)
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 ;;;; home
 
 (defvar reddigg-ui--home-buffer "*reddigg*")
@@ -909,6 +999,7 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
 (defun reddigg-ui-home (&optional force)
   "Open the home page.  With FORCE (prefix), refetch the subscriptions."
   (interactive "P")
+  (reddigg-ui--note-entry)
   (let ((buf (get-buffer-create reddigg-ui--home-buffer)))
     (with-current-buffer buf
       (unless (derived-mode-p 'reddigg-ui-home-mode) (reddigg-ui-home-mode)))
@@ -940,6 +1031,10 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
 ;;;; listing
 
 (defvar-local reddigg-ui--sub nil "Sub name, or :front.")
+(defvar-local reddigg-ui--user nil
+  "User whose page this listing is, or nil for a sub's listing.")
+(defvar-local reddigg-ui--tab 'submitted
+  "Tab of a user page: `submitted' or `comments'.")
 (defvar-local reddigg-ui--sort 'hot)
 (defvar-local reddigg-ui--scope 'week)
 (defvar-local reddigg-ui--after nil)
@@ -949,15 +1044,30 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
 
 
 (defun reddigg-ui--list-path (sub sort scope after)
-  ;; old.reddit is picky through the bridge: top and controversial work
-  ;; as a path segment (`/r/x/top.json'; a `sort=top' query is ignored
-  ;; and gives hot), while hot, new and rising as segments answer 403
-  ;; and want the bare listing, new/rising with `sort=' in the query.
-  (concat (if (eq sub :front) "" (format "/r/%s" sub))
-          (if (memq sort '(top controversial)) (format "/%s" sort)
-            (if (eq sub :front) "/" ""))
+  "Reddit path for the listing of SUB (or of `reddigg-ui--user'), SORT and
+SCOPE, after AFTER."
+  (if reddigg-ui--user
+      (reddigg-ui--user-path reddigg-ui--user reddigg-ui--tab sort scope after)
+    ;; old.reddit is picky through the bridge: top and controversial work
+    ;; as a path segment (`/r/x/top.json'; a `sort=top' query is ignored
+    ;; and gives hot), while hot, new and rising as segments answer 403
+    ;; and want the bare listing, new/rising with `sort=' in the query.
+    (concat (if (eq sub :front) "" (format "/r/%s" sub))
+            (if (memq sort '(top controversial)) (format "/%s" sort)
+              (if (eq sub :front) "/" ""))
+            ".json?raw_json=1&limit=" (number-to-string reddigg-ui-limit)
+            (unless (memq sort '(hot top controversial)) (format "&sort=%s" sort))
+            (when (memq sort '(top controversial)) (format "&t=%s" scope))
+            (when after (concat "&after=" after)))))
+
+(defun reddigg-ui--user-path (user tab sort scope after)
+  "Reddit path for USER's TAB (submitted or comments), SORT and SCOPE.
+Not a sub's path with a prefix: a user listing answers `?sort=' and
+`?t=' in the QUERY (checked through the bridge), while `/r/x/hot.json'
+style segments are the 403 form (only top and controversial work)."
+  (concat (format "/user/%s/%s" user (if (eq tab 'comments) "comments" "submitted"))
           ".json?raw_json=1&limit=" (number-to-string reddigg-ui-limit)
-          (unless (memq sort '(hot top controversial)) (format "&sort=%s" sort))
+          (unless (eq sort 'hot) (format "&sort=%s" sort))
           (when (memq sort '(top controversial)) (format "&t=%s" scope))
           (when after (concat "&after=" after))))
 
@@ -965,11 +1075,13 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
 (defun reddigg-ui-sub (sub &optional sort scope)
   "Open the listing of SUB (a name, or :front for the home feed)."
   (interactive (list (string-remove-prefix "r/" (read-string "Sub: "))))
+  (reddigg-ui--note-entry)
   (let ((buf (get-buffer-create
               (if (eq sub :front) "*reddigg: frontpage*" (format "*reddigg: r/%s*" sub)))))
     (with-current-buffer buf
       (unless (derived-mode-p 'reddigg-ui-list-mode) (reddigg-ui-list-mode))
       (setq reddigg-ui--sub sub
+            reddigg-ui--user nil
             reddigg-ui--sort (or sort reddigg-ui--sort)
             reddigg-ui--scope (or scope reddigg-ui--scope)))
     (switch-to-buffer buf)
@@ -994,7 +1106,8 @@ Call CB with a list of (NAME SUBSCRIBERS ICON-URL)."
                              (mapcar (lambda (c) (gethash "data" c))
                                      (reddigg-ui--list (gethash "children" data)))))
                (reddigg-ui--render-list)
-               (message "reddigg: %d posts" (length reddigg-ui--posts))))))
+               (message "reddigg: %d %s" (length reddigg-ui--posts)
+                        (if reddigg-ui--user "items" "posts"))))))
        (lambda (m)
          (when (buffer-live-p buf)
            (with-current-buffer buf (setq reddigg-ui--loading nil)))
@@ -1074,9 +1187,11 @@ for the next idle moment."
       (let ((seen (reddigg-ui--seen-p (gethash "id" p))))
         (if (and seen reddigg-ui--hide-seen)
             (cl-incf hidden)
-          (reddigg-ui--insert-row p seen))))
+          (if (reddigg-ui--comment-p p)
+              (reddigg-ui--insert-comment-row p seen)
+            (reddigg-ui--insert-row p seen)))))
     (insert "\n"
-            (apply #'propertize (if reddigg-ui--after "  > more posts" "  end of listing")
+            (apply #'propertize (if reddigg-ui--after "  > more" "  end of listing")
                    'face 'reddigg-ui-media
                    (if reddigg-ui--after
                        (list 'reddigg-ui-more-posts t 'mouse-face 'highlight
@@ -1088,25 +1203,43 @@ for the next idle moment."
               "")
             "\n")
     (setq header-line-format
-          (reddigg-ui--header
-           (format "%s · %s%s · %d posts"
-                   (if (eq reddigg-ui--sub :front) "frontpage" (concat "r/" reddigg-ui--sub))
-                   reddigg-ui--sort
-                   (if (memq reddigg-ui--sort '(top controversial))
-                       (format " %s" reddigg-ui--scope) "")
-                   (length reddigg-ui--posts))
-           (if reddigg-ui--hide-seen
+          (if reddigg-ui--user
+              (reddigg-ui--header
+               (format "u/%s · %s%s · %d %s"
+                       reddigg-ui--user
+                       reddigg-ui--tab
+                       (if (memq reddigg-ui--sort '(top controversial))
+                           (format " %s" reddigg-ui--scope) "")
+                       (length reddigg-ui--posts)
+                       (if (eq reddigg-ui--tab 'comments) "comments" "posts"))
+               (reddigg-ui--hints (cons "RET open" #'reddigg-ui-user-ret)
+                                  (cons (if (eq reddigg-ui--tab 'comments)
+                                            "t submitted" "t comments")
+                                        #'reddigg-ui-user-tab)
+                                  (cons "S sort" #'reddigg-ui-sort)
+                                  (cons "T scope" #'reddigg-ui-scope)
+                                  (cons "O browser" #'reddigg-ui-user-browse)))
+            (reddigg-ui--header
+             (format "%s · %s%s · %d posts"
+                     (if (eq reddigg-ui--sub :front) "frontpage" (concat "r/" reddigg-ui--sub))
+                     reddigg-ui--sort
+                     (if (memq reddigg-ui--sort '(top controversial))
+                         (format " %s" reddigg-ui--scope) "")
+                     (length reddigg-ui--posts))
+             (if reddigg-ui--hide-seen
+                 (reddigg-ui--hints (cons "n/p" #'reddigg-ui-next)
+                                    (cons "RET open" #'reddigg-ui-list-open)
+                                    (cons "i peek" #'reddigg-ui-peek-image)
+                                    (cons "I view" #'reddigg-ui-view-image)
+                                    (cons "s save" #'reddigg-ui-save-image)
+                                    (cons "H show seen" #'reddigg-ui-toggle-hide-seen))
                (reddigg-ui--hints (cons "n/p" #'reddigg-ui-next)
                                   (cons "RET open" #'reddigg-ui-list-open)
                                   (cons "i peek" #'reddigg-ui-peek-image)
                                   (cons "I view" #'reddigg-ui-view-image)
-                                  (cons "H show seen" #'reddigg-ui-toggle-hide-seen))
-             (reddigg-ui--hints (cons "n/p" #'reddigg-ui-next)
-                                (cons "RET open" #'reddigg-ui-list-open)
-                                (cons "i peek" #'reddigg-ui-peek-image)
-                                (cons "I view" #'reddigg-ui-view-image)
-                                (cons "s sort" #'reddigg-ui-sort)
-                                (cons "T scope" #'reddigg-ui-scope)))))
+                                  (cons "s save" #'reddigg-ui-save-image)
+                                  (cons "S sort" #'reddigg-ui-sort)
+                                  (cons "T scope" #'reddigg-ui-scope))))))
     (goto-char (point-min))
     (if-let* ((m (and id (text-property-search-forward 'reddigg-ui-pid id #'equal))))
         (goto-char (prop-match-beginning m))
@@ -1133,12 +1266,12 @@ for the next idle moment."
             (propertize (format "%s" (reddigg-ui--num (gethash "score" post)))
                         'face 'reddigg-ui-score)
             (propertize " ▲  " 'face 'reddigg-ui-meta)
-            (propertize (format "u/%s" (gethash "author" post)) 'face 'reddigg-ui-author)
+            (reddigg-ui--author-button (or (gethash "author" post) "[deleted]"))
             (propertize (format "  %s  %s comments"
                                 (reddigg-ui--age (gethash "created_utc" post))
                                 (reddigg-ui--num (gethash "num_comments" post)))
                         'face 'reddigg-ui-meta)
-            (if (eq reddigg-ui--sub :front)
+            (if (or (eq reddigg-ui--sub :front) reddigg-ui--user)
                 (concat "  " (propertize (format "r/%s" (gethash "subreddit" post))
                                          'face 'reddigg-ui-sub))
               "")
@@ -1223,7 +1356,366 @@ for the next idle moment."
   (setq reddigg-ui--posts nil reddigg-ui--after nil)
   (reddigg-ui--load-posts (current-buffer)))
 
+;;;; user pages
+;;
+;; A profile is a listing with a different path: `/user/NAME/submitted.json'
+;; or `/comments.json', sorted with query parameters.  Two things do not
+;; carry over from a sub's listing: the submitted tab mixes the posts a
+;; user made on their profile (`r/u_NAME', a t3 like any other) with the
+;; comments they wrote elsewhere (a t1, which has no title, no thumbnail
+;; and no score worth a post row), so a comment gets a row of its own.
+
+(defun reddigg-ui--read-user ()
+  "Prompt for a user name, without its `u/' prefix."
+  (let ((s (string-trim (read-string "User: "))))
+    (string-remove-prefix "u/" (string-remove-prefix "/u/" s))))
+
+(defun reddigg-ui--comment-p (thing)
+  "Non-nil when THING is a comment rather than a post.
+A t1 has a body and no title; profile posts and every t3 have a title."
+  (and (hash-table-p thing)
+       (null (gethash "title" thing))
+       (or (gethash "body" thing) (gethash "link_title" thing)
+           (gethash "parent_id" thing))
+       t))
+
+;;;###autoload
+(defun reddigg-ui-user (name &optional tab)
+  "Open NAME's profile: their submitted posts, or their comments with TAB."
+  (interactive (list (reddigg-ui--read-user)))
+  (let* ((name (string-trim (string-remove-prefix "u/" (string-remove-prefix "/u/" name))))
+         (tab (or tab 'submitted)))
+    (when (string-empty-p name) (user-error "No user"))
+    (reddigg-ui--note-entry)
+    (let ((buf (get-buffer-create (format "*reddigg: u/%s*" name))))
+      (with-current-buffer buf
+        (unless (derived-mode-p 'reddigg-ui-user-mode) (reddigg-ui-user-mode))
+        (unless (and (equal reddigg-ui--user name)
+                     (eq reddigg-ui--tab tab)
+                     reddigg-ui--posts)
+          (setq reddigg-ui--sub nil
+                reddigg-ui--user name
+                reddigg-ui--tab tab
+                reddigg-ui--posts nil
+                reddigg-ui--after nil)))
+      (switch-to-buffer buf)
+      (with-current-buffer buf
+        ;; The header says which tab is loading before the answer is here;
+        ;; a page that already has its items is just redrawn.
+        (reddigg-ui--render-list)
+        (unless reddigg-ui--posts
+          (reddigg-ui--load-posts buf))))))
+
+(defun reddigg-ui-user-tab ()
+  "Switch this user page between submitted posts and comments."
+  (interactive)
+  (unless reddigg-ui--user (user-error "Not a user page"))
+  (setq reddigg-ui--tab (if (eq reddigg-ui--tab 'comments) 'submitted 'comments)
+        reddigg-ui--posts nil
+        reddigg-ui--after nil)
+  (reddigg-ui--render-list)
+  (reddigg-ui--load-posts (current-buffer)))
+
+(defun reddigg-ui-user-browse ()
+  "Open this user's profile in the browser."
+  (interactive)
+  (unless reddigg-ui--user (user-error "Not a user page"))
+  (browse-url (format "https://old.reddit.com/user/%s" reddigg-ui--user)))
+
+(defun reddigg-ui-user-ret ()
+  "Open the thread the comment at point answers, or the post at point."
+  (interactive)
+  (if-let* ((c (reddigg-ui--prop 'reddigg-ui-comment)))
+      (progn
+        (reddigg-ui--dim-row)
+        (reddigg-ui-post (gethash "permalink" c)))
+    (reddigg-ui-list-open)))
+
+(defun reddigg-ui--insert-comment-row (thing seen)
+  "Insert a row for comment THING in a user's comments tab; SEEN dims it."
+  (let* ((start (point))
+         (body (or (gethash "body" thing) ""))
+         (line (car (split-string body "\n")))
+         (title (if (> (length line) 160) (concat (substring line 0 160) "…") line))
+         (column (reddigg-ui--text-column))
+         (link (or (gethash "link_title" thing) "")))
+    (insert (propertize title 'face (if seen 'reddigg-ui-seen 'reddigg-ui-title)))
+    (put-text-property start (point) 'wrap-prefix (reddigg-ui--px column))
+    (put-text-property start (point) 'reddigg-ui-title-region t)
+    (insert "\n" (reddigg-ui--px column)
+            (propertize (format "%s" (reddigg-ui--num (gethash "score" thing)))
+                        'face 'reddigg-ui-score)
+            (propertize " ▲  " 'face 'reddigg-ui-meta)
+            (reddigg-ui--author-button (or (gethash "author" thing) "[deleted]"))
+            (propertize (format "  %s  on %s"
+                                (reddigg-ui--age (gethash "created_utc" thing))
+                                (truncate-string-to-width link 60 nil nil "…"))
+                        'face 'reddigg-ui-meta)
+            (when-let* ((sub (gethash "subreddit" thing)))
+              (concat "  " (propertize (format "r/%s" sub) 'face 'reddigg-ui-sub)))
+            "\n")
+    (reddigg-ui--mark-item start (point) 'reddigg-ui-comment thing
+                           'reddigg-ui-pid (gethash "id" thing)
+                           'mouse-face 'highlight
+                           'help-echo "RET open the thread")
+    (insert "\n")))
+
 ;;;; links, media, images
+;;
+;; State of the pane and the viewer, read by the copy and save commands
+;; below before their modes are defined: declared here, not with them.
+(defvar reddigg-ui--peek-post)
+(defvar reddigg-ui--peek-url)
+(defvar reddigg-ui--img-url)
+
+;; The author is a link to their page: `u/name' carries the name and a
+;; mouse map, so a click opens the page of the author CLICKED (the row
+;; under the cursor is not always the row at point).
+
+(defun reddigg-ui--author-button (name &optional face)
+  "The username NAME as clickable `u/name' text, or nil for NAME nil."
+  (when name
+    (let ((s (propertize (format "u/%s" name)
+                         'face (or face 'reddigg-ui-author)
+                         'mouse-face 'highlight
+                         'help-echo "click or u: this user's page"
+                         'reddigg-ui-author-name (unless (equal name "[deleted]") name))))
+      (when (get-text-property 0 'reddigg-ui-author-name s)
+        (let ((m (make-sparse-keymap)))
+          (define-key m [mouse-1] #'reddigg-ui--mouse-author)
+          (add-text-properties 0 (length s) (list 'keymap m) s)))
+      s)))
+
+(defun reddigg-ui--mouse-author (event)
+  "Open the page of the author clicked in EVENT."
+  (interactive "e")
+  (let* ((pos (event-start event))
+         (win (posn-window pos))
+         (pt (posn-point pos)))
+    (unless (windowp win) (user-error "Nothing here"))
+    (with-selected-window win
+      (with-current-buffer (window-buffer win)
+        (let ((name (and (integer-or-marker-p pt)
+                         (get-text-property pt 'reddigg-ui-author-name))))
+          (if name (reddigg-ui-user name) (reddigg-ui-user-at-point)))))))
+
+(defun reddigg-ui--comment-author ()
+  "Author of the comment at point in a post, or nil."
+  (when (derived-mode-p 'reddigg-ui-post-mode)
+    (when-let* ((h (reddigg-ui--cmt-header)))
+      (let ((data (get-text-property h 'reddigg-ui-cdata)))
+        (when (hash-table-p data)
+          (let ((name (gethash "author" data)))
+            (and name (not (equal name "[deleted]")) name)))))))
+
+(defun reddigg-ui--author-at-point ()
+  "The username the content at point belongs to, or nil."
+  (or (reddigg-ui--comment-author)
+      (let ((c (reddigg-ui--prop 'reddigg-ui-comment)))
+        (and (hash-table-p c)
+             (let ((name (gethash "author" c)))
+               (and name (not (equal name "[deleted]")) name))))
+      (let ((post (reddigg-ui--current-post)))
+        (and (hash-table-p post)
+             (let ((name (gethash "author" post)))
+               (and name (not (equal name "[deleted]")) name))))
+      (get-text-property (point) 'reddigg-ui-author-name)))
+
+(defun reddigg-ui-user-at-point ()
+  "Open the user page of the author here."
+  (interactive)
+  (let ((name (cond ((derived-mode-p 'reddigg-ui-image-mode)
+                     (let ((post (nth 1 (reddigg-ui--image-entry))))
+                       (and (hash-table-p post) (gethash "author" post))))
+                    ((derived-mode-p 'reddigg-ui-peek-mode)
+                     (and (hash-table-p reddigg-ui--peek-post)
+                          (gethash "author" reddigg-ui--peek-post)))
+                    (t (reddigg-ui--author-at-point)))))
+    (when (member name '(nil "[deleted]"))
+      (user-error "No author here"))
+    (reddigg-ui-user name)))
+
+(defun reddigg-ui--permalink-at-point ()
+  "Reddit path of the comment at point in a post, else of the post."
+  (or (when (derived-mode-p 'reddigg-ui-post-mode)
+        (when-let* ((h (reddigg-ui--cmt-header)))
+          (let ((data (get-text-property h 'reddigg-ui-cdata)))
+            (and (hash-table-p data) (gethash "permalink" data)))))
+      (let ((c (reddigg-ui--prop 'reddigg-ui-comment)))
+        (and (hash-table-p c) (gethash "permalink" c)))
+      (let ((post (if (derived-mode-p 'reddigg-ui-peek-mode)
+                      reddigg-ui--peek-post
+                    (reddigg-ui--current-post))))
+        (and (hash-table-p post) (gethash "permalink" post)))))
+
+(defun reddigg-ui-copy-link ()
+  "Copy the reddit link of this post, or of the comment at point."
+  (interactive)
+  (let ((path (or (reddigg-ui--permalink-at-point) (user-error "No post here"))))
+    (let ((u (if (string-prefix-p "http" path) path
+               (concat "https://www.reddit.com" path))))
+      (kill-new u)
+      (message "%s" u))))
+
+(defun reddigg-ui-copy-media-link ()
+  "Copy the URL of the picture here."
+  (interactive)
+  (let ((url (cond ((derived-mode-p 'reddigg-ui-image-mode)
+                    (or reddigg-ui--img-url (nth 0 (reddigg-ui--image-entry))))
+                   ((derived-mode-p 'reddigg-ui-peek-mode) reddigg-ui--peek-url)
+                   (t (cdr (reddigg-ui--picture-at-point))))))
+    (unless url (user-error "No picture here"))
+    (kill-new url)
+    (message "%s" url)))
+
+;;;; saving
+;;
+;; A saved picture is the ORIGINAL behind the preview on screen: the 1080
+;; ladder is what reading costs, a file is worth the pixels the
+;; photographer uploaded, and the original is one download away (the
+;; viewer's `f' already fetches it).  The bytes land in the thumbnail
+;; cache first (`--ensure-file', one file per URL by md5) and are copied
+;; out under a name made from the title and the post id.  A video never
+;; goes through that cache: mpv streams reddit's DASH manifest, and
+;; yt-dlp is what can write a file with sound in it.
+
+(defun reddigg-ui--save-ext (url default)
+  "File extension for URL, or DEFAULT when it has none worth keeping."
+  (let* ((path (if (stringp url) (car (split-string url "[?#]")) ""))
+         (ext (and (string-match "\\.\\([A-Za-z0-9]+\\)\\'" path)
+                   (downcase (match-string 1 path)))))
+    (cond ((member ext '("jpeg" "jpe")) "jpg")
+          ((member ext '("jpg" "png" "gif" "webp" "mp4" "webm")) ext)
+          (t default))))
+
+(defun reddigg-ui--save-name (post &optional suffix ext)
+  "A file name for POST's media: its title, its id, SUFFIX, EXT.
+Everything a shell or a file manager chokes on becomes a space, and a
+very long title is cut: the id keeps the name unique anyway."
+  (let* ((title (or (and (hash-table-p post) (gethash "title" post))
+                    (and (hash-table-p post) (gethash "link_title" post))
+                    "reddit"))
+         (id (and (hash-table-p post) (gethash "id" post)))
+         (clean (string-trim
+                 (replace-regexp-in-string
+                  "[ \t\n]+" " "
+                  (replace-regexp-in-string "[/\\\\:*?\"<>|[:cntrl:]]+" " " title))
+                 "[ \t\n]+" "[ \t\n]+"))
+         (short (string-trim (truncate-string-to-width clean 70 nil nil ""))))
+    (concat (if (string-empty-p short) "reddit" short)
+            (if id (format " [%s]" id) "")
+            (if suffix (format "-%d" suffix) "")
+            "." (or ext "jpg"))))
+
+(defun reddigg-ui--save-dir (dir)
+  "DIR as an absolute directory name."
+  (file-name-as-directory (expand-file-name dir)))
+
+(defun reddigg-ui--image-target ()
+  "The (POST . URL) picture to save from this buffer."
+  (cond
+   ((derived-mode-p 'reddigg-ui-image-mode)
+    (let ((entry (reddigg-ui--image-entry)))
+      (cons (nth 1 entry) (or reddigg-ui--img-url (nth 0 entry)))))
+   ((derived-mode-p 'reddigg-ui-peek-mode)
+    (cons reddigg-ui--peek-post reddigg-ui--peek-url))
+   (t (reddigg-ui--picture-at-point))))
+
+(defun reddigg-ui--original (post url)
+  "URL's full-size version in POST, or URL when it has none."
+  (or (and post (reddigg-ui--original-url post url)) url))
+
+(defun reddigg-ui--copy-out (url file done)
+  "Get URL's bytes and write them to FILE; call DONE with the success.
+The download goes through the cache queue, so saving behind a listing of
+thumbnails does not open a second kind of connection."
+  (reddigg-ui--ensure-file
+   url
+   (lambda (ok)
+     (funcall done
+              (and ok
+                   (condition-case err
+                       (progn
+                         (make-directory (file-name-directory file) t)
+                         (copy-file (reddigg-ui--image-file url) file t)
+                         t)
+                     (error (message "reddigg: %s" (error-message-string err))
+                            nil)))))))
+
+(defun reddigg-ui-save-image (&optional every)
+  "Save the picture here, the original behind the preview.
+With prefix EVERY, ask for a directory and save every picture of the
+post into it."
+  (interactive "P")
+  (let* ((target (reddigg-ui--image-target))
+         (post (car target))
+         (url (cdr target)))
+    (unless url (user-error "No picture here"))
+    (if (not every)
+        (let* ((full (reddigg-ui--original post url))
+               (file (read-file-name "Save image: "
+                                     (reddigg-ui--save-dir reddigg-ui-save-image-dir)
+                                     nil nil
+                                     (reddigg-ui--save-name
+                                      post nil (reddigg-ui--save-ext full "jpg")))))
+          (reddigg-ui--copy-out
+           full file
+           (lambda (ok) (message (if ok "saved %s" "could not save %s") file))))
+      (let* ((urls (mapcar (lambda (u) (reddigg-ui--original post u))
+                           (reddigg-ui--post-image-urls post)))
+             (total (length urls)))
+        (unless urls (user-error "No picture in this post"))
+        (let ((dir (read-directory-name "Save images in: "
+                                        (reddigg-ui--save-dir reddigg-ui-save-image-dir))))
+          (cl-labels ((one (rest index)
+                        (if (null rest)
+                            (message "reddigg: %d image%s in %s"
+                                     total (if (= total 1) "" "s") dir)
+                          (let ((file (expand-file-name
+                                       (reddigg-ui--save-name
+                                        post (if (> total 1) (1+ index) nil)
+                                        (reddigg-ui--save-ext (car rest) "jpg"))
+                                       dir)))
+                            (reddigg-ui--copy-out
+                             (car rest) file
+                             (lambda (_ok) (one (cdr rest) (1+ index))))))))
+            (one urls 0)))))))
+
+(defun reddigg-ui--video-post ()
+  "The post whose video to save from this buffer, or nil."
+  (cond ((derived-mode-p 'reddigg-ui-image-mode) (nth 1 (reddigg-ui--image-entry)))
+        ((derived-mode-p 'reddigg-ui-peek-mode) reddigg-ui--peek-post)
+        (t (reddigg-ui--current-post))))
+
+(defun reddigg-ui-save-video ()
+  "Save this post's video with yt-dlp, sound included."
+  (interactive)
+  (let* ((post (or (reddigg-ui--video-post) (user-error "No post here")))
+         (url (or (reddigg-ui--video-url post) (user-error "No video in this post")))
+         (file (read-file-name "Save video: "
+                               (reddigg-ui--save-dir reddigg-ui-save-video-dir)
+                               nil nil (reddigg-ui--save-name post nil "mp4"))))
+    (make-directory (file-name-directory file) t)
+    (let ((buf (get-buffer-create "*reddigg yt-dlp*"))
+          proc)
+      (setq proc
+            (make-process
+             :name "reddigg-yt-dlp"
+             :buffer buf
+             :command (list reddigg-ui-yt-dlp "--no-playlist" "--no-progress"
+                            ;; best video plus best audio: the DASH
+                            ;; manifest has them apart, and `-f best'
+                            ;; would take the muxed fallback (silent).
+                            "-f" "bv*+ba/b" "--merge-output-format" "mp4"
+                            "-o" file url)))
+      (message "reddigg: downloading the video...")
+      (set-process-sentinel
+       proc
+       (lambda (p _ev)
+         (when (memq (process-status p) '(exit signal))
+           (if (and (eq (process-status p) 'exit) (zerop (process-exit-status p)))
+               (message "reddigg: saved %s" file)
+             (message "reddigg: yt-dlp failed, see *reddigg yt-dlp*"))))))))
 
 (defun reddigg-ui--image-url-p (url)
   (and (stringp url)
@@ -1282,8 +1774,13 @@ comment)."
 
 (defun reddigg-ui--video-url (post)
   "A URL mpv/yt-dlp can play for POST, or nil.
-Reddit's fallback_url is video only, so the HLS stream (with sound) goes first."
-  (or (reddigg-ui--get-in post "secure_media" "reddit_video" "hls_url")
+The DASH manifest goes first: v.redd.it answers the HLS playlist with
+403 (S3 AccessDenied, checked from the PC and from the mac) while
+DASHPlaylist.mpd works and carries both the video and the audio, which
+is why the CMAF `fallback_url' alone would save a silent file."
+  (or (reddigg-ui--get-in post "secure_media" "reddit_video" "dash_url")
+      (reddigg-ui--get-in post "media" "reddit_video" "dash_url")
+      (reddigg-ui--get-in post "secure_media" "reddit_video" "hls_url")
       (reddigg-ui--get-in post "media" "reddit_video" "hls_url")
       (reddigg-ui--get-in post "secure_media" "reddit_video" "fallback_url")
       (let ((u (gethash "url" post)))
@@ -1310,21 +1807,20 @@ Reddit's fallback_url is video only, so the HLS stream (with sound) goes first."
     (funcall reddigg-ui-player-function u)))
 
 (defun reddigg-ui-browse ()
-  "Open the post in the browser (its link, or its reddit page)."
+  "Open the post in the browser (its link, or its reddit page).
+On a comment row of a user page there is no post here: the thread the
+comment answers is what to open."
   (interactive)
-  (let* ((p (or (reddigg-ui--current-post) (user-error "No post here")))
-         (u (gethash "url" p)))
-    (browse-url (if (or (eq (gethash "is_self" p) t) (not (stringp u)))
-                    (concat "https://old.reddit.com" (gethash "permalink" p))
-                  u))))
-
-(defun reddigg-ui-copy-link ()
-  "Copy the reddit link of this post."
-  (interactive)
-  (let* ((p (or (reddigg-ui--current-post) (user-error "No post here")))
-         (u (concat "https://www.reddit.com" (gethash "permalink" p))))
-    (kill-new u)
-    (message "%s" u)))
+  (let* ((c (reddigg-ui--prop 'reddigg-ui-comment))
+         (p (reddigg-ui--current-post)))
+    (cond
+     (p (let ((u (gethash "url" p)))
+          (browse-url (if (or (eq (gethash "is_self" p) t) (not (stringp u)))
+                          (concat "https://old.reddit.com" (gethash "permalink" p))
+                        u))))
+     ((hash-table-p c)
+      (browse-url (concat "https://old.reddit.com" (gethash "permalink" c))))
+     (t (user-error "No post here")))))
 
 ;;;; the image viewer
 ;;
@@ -1553,7 +2049,10 @@ A nil IMG means the bytes could not be decoded: say so in its place."
              (reddigg-ui--hint "f fit/natural" #'reddigg-ui-image-fit) " · "
              (reddigg-ui--hint "+/- zoom" #'reddigg-ui-image-zoom) " · "
              (reddigg-ui--hint "c t h n pan") " · "
-             (reddigg-ui--hint "q back" #'reddigg-ui-image-back)))))
+             (reddigg-ui--hint "s save" #'reddigg-ui-save-image) " · "
+             (reddigg-ui--hint "w link" #'reddigg-ui-image-copy-post) " · "
+             (reddigg-ui--hint "DEL back" #'reddigg-ui-image-back) " · "
+             (reddigg-ui--hint "q quit" #'reddigg-ui-quit)))))
 
 (defun reddigg-ui--image-entry () (nth reddigg-ui--img-index reddigg-ui--img-entries))
 
@@ -1701,12 +2200,19 @@ whole-screen jump instead."
                     (concat "https://www.reddit.com" (gethash "permalink" post))
                   (nth 0 entry)))))
 
-(defun reddigg-ui-image-copy ()
-  "Copy the URL of the picture on screen."
+(defun reddigg-ui-image-copy-post ()
+  "Copy the reddit link of the post on screen.
+The picture's own URL is `reddigg-ui-copy-media-link' on W: a viewer
+entry can be a picture no post owns (an image linked in a comment), and
+then that URL is all there is."
   (interactive)
-  (let ((url (or reddigg-ui--img-url (nth 0 (reddigg-ui--image-entry)))))
-    (kill-new url)
-    (message "%s" url)))
+  (let* ((entry (reddigg-ui--image-entry))
+         (post (nth 1 entry))
+         (path (and (hash-table-p post) (gethash "permalink" post)))
+         (u (or (and path (concat "https://www.reddit.com" path))
+                (nth 0 entry))))
+    (kill-new u)
+    (message "%s" u)))
 
 (defun reddigg-ui-image-play ()
   "Play the current entry's post in mpv, when it has a video."
@@ -1731,7 +2237,7 @@ whole-screen jump instead."
 (defvar reddigg-ui-image-mode-map (make-sparse-keymap)
   "Keys of the image viewer.")
 
-(define-key reddigg-ui-image-mode-map "q" #'reddigg-ui-image-back)
+(define-key reddigg-ui-image-mode-map "q" #'reddigg-ui-quit)
 (define-key reddigg-ui-image-mode-map (kbd "DEL") #'reddigg-ui-image-back)
 (define-key reddigg-ui-image-mode-map (kbd "<right>") #'reddigg-ui-image-next)
 (define-key reddigg-ui-image-mode-map (kbd "<left>") #'reddigg-ui-image-prev)
@@ -1746,7 +2252,11 @@ whole-screen jump instead."
 (define-key reddigg-ui-image-mode-map "0" #'reddigg-ui-image-reset)
 (define-key reddigg-ui-image-mode-map "g" #'reddigg-ui-image-gif)
 (define-key reddigg-ui-image-mode-map "o" #'reddigg-ui-image-browse)
-(define-key reddigg-ui-image-mode-map "w" #'reddigg-ui-image-copy)
+(define-key reddigg-ui-image-mode-map "w" #'reddigg-ui-image-copy-post)
+(define-key reddigg-ui-image-mode-map "W" #'reddigg-ui-copy-media-link)
+(define-key reddigg-ui-image-mode-map "s" #'reddigg-ui-save-image)
+(define-key reddigg-ui-image-mode-map "V" #'reddigg-ui-save-video)
+(define-key reddigg-ui-image-mode-map "u" #'reddigg-ui-user-at-point)
 (define-key reddigg-ui-image-mode-map "v" #'reddigg-ui-image-play)
 (define-key reddigg-ui-image-mode-map (kbd "<mouse-1>") #'reddigg-ui--mouse-open)
 
@@ -1766,7 +2276,7 @@ whole-screen jump instead."
 ;;
 ;; i in a listing (or the frontpage) shows the row's image in a side
 ;; window without moving focus: the pane follows the listing's point,
-;; n/p skip to the next row that has a picture, q closes it.  The pane
+;; n/p skip to the next row that has a picture, DEL closes it.  The pane
 ;; is a real Emacs window, so resizing the frame re-fits it, and
 ;; clicking it opens the full viewer.
 
@@ -1827,7 +2337,9 @@ buffer-local variables, so it must be set after the mode runs."
              (truncate-string-to-width title 48 nil nil "…")
              (if (> total 1) (format " · %d images" total) ""))
      (concat (reddigg-ui--hint "RET view" #'reddigg-ui-peek-view) " · "
-             (reddigg-ui--hint "q close" #'reddigg-ui-peek-close)))))
+             (reddigg-ui--hint "s save" #'reddigg-ui-save-image) " · "
+             (reddigg-ui--hint "DEL close" #'reddigg-ui-peek-close) " · "
+             (reddigg-ui--hint "q quit" #'reddigg-ui-quit)))))
 
 (defun reddigg-ui-peek (&optional post)
   "Show the image of POST (default: the one at point) in a side pane."
@@ -1886,10 +2398,15 @@ buffer instead of from here."
 (defvar reddigg-ui-peek-mode-map (make-sparse-keymap)
   "Keys of the peek pane.")
 
-(define-key reddigg-ui-peek-mode-map "q" #'reddigg-ui-peek-close)
+(define-key reddigg-ui-peek-mode-map "q" #'reddigg-ui-quit)
 (define-key reddigg-ui-peek-mode-map (kbd "DEL") #'reddigg-ui-peek-close)
 (define-key reddigg-ui-peek-mode-map (kbd "RET") #'reddigg-ui-peek-view)
 (define-key reddigg-ui-peek-mode-map "I" #'reddigg-ui-peek-view)
+(define-key reddigg-ui-peek-mode-map "w" #'reddigg-ui-copy-link)
+(define-key reddigg-ui-peek-mode-map "W" #'reddigg-ui-copy-media-link)
+(define-key reddigg-ui-peek-mode-map "s" #'reddigg-ui-save-image)
+(define-key reddigg-ui-peek-mode-map "V" #'reddigg-ui-save-video)
+(define-key reddigg-ui-peek-mode-map "u" #'reddigg-ui-user-at-point)
 (define-key reddigg-ui-peek-mode-map (kbd "<mouse-1>") #'reddigg-ui-peek-view)
 (define-key reddigg-ui-peek-mode-map "n" #'reddigg-ui-peek-next)
 (define-key reddigg-ui-peek-mode-map "p" #'reddigg-ui-peek-prev)
@@ -1989,6 +2506,7 @@ POST-FROM, when given, is the listing to walk with n/p."
 
 (defun reddigg-ui--show-post (path listing index)
   "Show the post at PATH; LISTING and INDEX let n/p walk it."
+  (reddigg-ui--note-entry)
   (let* ((buf (get-buffer-create reddigg-ui--post-buffer))
          (config (or (and (eq (window-buffer) buf)
                           (buffer-local-value 'reddigg-ui--restore buf))
@@ -2015,7 +2533,8 @@ POST-FROM, when given, is the listing to walk with n/p."
                                 (format "r/%s" (buffer-local-value 'reddigg-ui--sub listing)))
                               (if index (1+ index) "?")))
                  "reddigg")
-             (reddigg-ui--hint "q back" #'reddigg-ui-back)))
+             (concat (reddigg-ui--hint "DEL back" #'reddigg-ui-back) " · "
+                     (reddigg-ui--hint "q quit" #'reddigg-ui-quit))))
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (propertize "loading..." 'face 'reddigg-ui-meta))))
@@ -2159,7 +2678,9 @@ POST-FROM, when given, is the listing to walk with n/p."
    (concat (reddigg-ui--hint "n/p posts" #'reddigg-ui-walk-next) " · "
            (reddigg-ui--hint "[ ] image" #'reddigg-ui-gallery-next) " · "
            (reddigg-ui--hint "I view" #'reddigg-ui-view-image) " · "
-           (reddigg-ui--hint "q back" #'reddigg-ui-back))))
+           (reddigg-ui--hint "s save" #'reddigg-ui-save-image) " · "
+           (reddigg-ui--hint "DEL back" #'reddigg-ui-back) " · "
+           (reddigg-ui--hint "q quit" #'reddigg-ui-quit))))
 
 (defun reddigg-ui--render-post (res)
   (let* ((post (gethash "data" (reddigg-ui--get-in res 0 "data" "children" 0)))
@@ -2172,7 +2693,7 @@ POST-FROM, when given, is the listing to walk with n/p."
     (erase-buffer)
     (insert (propertize (gethash "title" post)
                         'face '(:inherit reddigg-ui-title :height 1.25)) "\n")
-    (insert (propertize (format "u/%s" (gethash "author" post)) 'face 'reddigg-ui-author)
+    (insert (reddigg-ui--author-button (or (gethash "author" post) "[deleted]"))
             (propertize (format "  %s pts  %s  %s comments"
                                 (reddigg-ui--num (gethash "score" post))
                                 (reddigg-ui--age (gethash "created_utc" post))
@@ -2226,10 +2747,9 @@ POST-FROM, when given, is the listing to walk with n/p."
          (mine (equal (gethash "author" data) (gethash "author" reddigg-ui--post))))
     (push id reddigg-ui--new-ids)
     (insert (if new (propertize "● " 'face 'reddigg-ui-new) "")
-            (propertize (format "u/%s" (or (gethash "author" data) "[deleted]"))
-                        'face (if mine
-                                  '(:inherit reddigg-ui-author :weight bold)
-                                'reddigg-ui-author))
+            (reddigg-ui--author-button
+             (or (gethash "author" data) "[deleted]")
+             (if mine '(:inherit reddigg-ui-author :weight bold) 'reddigg-ui-author))
             (propertize (format "  %s  %s"
                                 (if (numberp score)
                                     (format "%s pts" (reddigg-ui--num score))

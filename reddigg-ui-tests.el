@@ -43,6 +43,14 @@
 (defvar reddigg-ui--img-entries)
 (defvar reddigg-ui--img-index)
 (defvar reddigg-ui--img-want)
+(defvar reddigg-ui--entry-config)
+(defvar reddigg-ui--user)
+(defvar reddigg-ui--tab)
+(defvar reddigg-ui--sub)
+(defvar reddigg-ui--sort)
+(defvar reddigg-ui--scope)
+(defvar reddigg-ui--after)
+(defvar reddigg-ui-limit)
 
 (declare-function reddigg-ui--age "reddigg-ui" (epoch))
 (declare-function reddigg-ui--animate "reddigg-ui" (img pos))
@@ -57,14 +65,32 @@
 (declare-function reddigg-ui--image-full-p "reddigg-ui" (url))
 (declare-function reddigg-ui--image-url-p "reddigg-ui" (url))
 (declare-function reddigg-ui--image-wants-original-p "reddigg-ui" ())
+(declare-function reddigg-ui--author-at-point "reddigg-ui" ())
+(declare-function reddigg-ui--author-button "reddigg-ui" (name &optional face))
+(declare-function reddigg-ui--comment-p "reddigg-ui" (thing))
+(declare-function reddigg-ui--insert-comment-row "reddigg-ui" (thing seen))
+(declare-function reddigg-ui--list-path "reddigg-ui" (sub sort scope after))
+(declare-function reddigg-ui--mark-item "reddigg-ui" (beg end &rest props))
+(declare-function reddigg-ui--original "reddigg-ui" (post url))
+(declare-function reddigg-ui--permalink-at-point "reddigg-ui" ())
+(declare-function reddigg-ui--save-ext "reddigg-ui" (url default))
+(declare-function reddigg-ui--save-name "reddigg-ui" (post &optional suffix ext))
+(declare-function reddigg-ui--video-url "reddigg-ui" (post))
+(declare-function reddigg-ui--user-path "reddigg-ui" (user tab sort scope after))
+(declare-function reddigg-ui-user-mode "reddigg-ui" ())
+(declare-function reddigg-ui--note-entry "reddigg-ui" ())
 (declare-function reddigg-ui--num "reddigg-ui" (n))
 (declare-function reddigg-ui--original-url "reddigg-ui" (post url))
+(declare-function reddigg-ui--page-buffers "reddigg-ui" ())
 (declare-function reddigg-ui--picture-at-point "reddigg-ui" ())
 (declare-function reddigg-ui--post-image-urls "reddigg-ui" (post))
 (declare-function reddigg-ui--prefetch "reddigg-ui" (url))
 (declare-function reddigg-ui--same-post-p "reddigg-ui" (a b))
+(declare-function reddigg-ui-image-mode "reddigg-ui" ())
 (declare-function reddigg-ui-list-mode "reddigg-ui" ())
+(declare-function reddigg-ui-peek-mode "reddigg-ui" ())
 (declare-function reddigg-ui-post-mode "reddigg-ui" ())
+(declare-function reddigg-ui-quit "reddigg-ui" ())
 
 (defun reddigg-ui-tests--require ()
   "Load the code under test."
@@ -450,6 +476,230 @@ post's own picture; a link that is not an image means none of them."
   (should (equal (reddigg-ui--num 12345) "12k"))
   (should (equal (reddigg-ui--num nil) "-"))
   (should (equal (reddigg-ui--age nil) "?")))
+
+;;;; quitting
+
+(ert-deftest reddigg-ui-tests-page-buffers-finds-every-mode ()
+  "The pages, the pane and the viewer are all reddigg buffers."
+  (reddigg-ui-tests--require)
+  (let ((page (get-buffer-create "*reddigg-tests page*"))
+        (pane (get-buffer-create "*reddigg-tests pane*"))
+        (viewer (get-buffer-create "*reddigg-tests viewer*"))
+        (other (get-buffer-create "*reddigg-tests other*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer page (reddigg-ui-list-mode))
+          (with-current-buffer pane (reddigg-ui-peek-mode))
+          (with-current-buffer viewer (reddigg-ui-image-mode))
+          (let ((found (reddigg-ui--page-buffers)))
+            (should (memq page found))
+            (should (memq pane found))
+            (should (memq viewer found))
+            (should-not (memq other found))))
+      (dolist (b (list page pane viewer other))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest reddigg-ui-tests-note-entry-keeps-the-first-frame ()
+  "Entering reddigg again inside itself keeps the frame from before."
+  (reddigg-ui-tests--require)
+  (let ((page (get-buffer-create "*reddigg-tests page*")))
+    (unwind-protect
+        (progn
+          (setq reddigg-ui--entry-config 'first)
+          (with-current-buffer page (reddigg-ui-list-mode))
+          (reddigg-ui--note-entry)
+          (should (eq reddigg-ui--entry-config 'first))
+          (kill-buffer page)
+          (reddigg-ui--note-entry)
+          (should (window-configuration-p reddigg-ui--entry-config)))
+      (when (buffer-live-p page) (kill-buffer page))
+      (setq reddigg-ui--entry-config nil))))
+
+(ert-deftest reddigg-ui-tests-quit-kills-and-restores ()
+  "q kills the pages and puts the frame back where it was."
+  (reddigg-ui-tests--require)
+  (let ((other (get-buffer-create "*reddigg-tests other*"))
+        (page (get-buffer-create "*reddigg-tests page*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer other)
+          (reddigg-ui--note-entry)
+          (with-current-buffer page (reddigg-ui-list-mode))
+          (switch-to-buffer page)
+          (reddigg-ui-quit)
+          (should-not (buffer-live-p page))
+          (should (eq (window-buffer) other))
+          (should-not reddigg-ui--entry-config))
+      (dolist (b (list page other))
+        (when (buffer-live-p b) (kill-buffer b)))
+      (setq reddigg-ui--entry-config nil))))
+
+(ert-deftest reddigg-ui-tests-quit-without-a-frame ()
+  "Without a saved frame the page goes and the window shows something else."
+  (reddigg-ui-tests--require)
+  (let ((page (get-buffer-create "*reddigg-tests page*"))
+        (other (get-buffer-create "*reddigg-tests other*")))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer other)
+          (switch-to-buffer page)
+          (with-current-buffer page (reddigg-ui-list-mode))
+          (setq reddigg-ui--entry-config nil)
+          (reddigg-ui-quit)
+          (should-not (buffer-live-p page))
+          (should-not (derived-mode-p 'reddigg-ui-mode)))
+      (dolist (b (list page other))
+        (when (buffer-live-p b) (kill-buffer b)))
+      (setq reddigg-ui--entry-config nil))))
+
+;;;; user pages
+
+(ert-deftest reddigg-ui-tests-user-path-sorts-as-a-query ()
+  "A user listing takes sort and scope in the query, not as a segment."
+  (reddigg-ui-tests--require)
+  (let ((reddigg-ui-limit 40))
+    (should (equal (reddigg-ui--user-path "spez" 'submitted 'hot 'week nil)
+                   "/user/spez/submitted.json?raw_json=1&limit=40"))
+    (should (equal (reddigg-ui--user-path "spez" 'submitted 'new 'week nil)
+                   "/user/spez/submitted.json?raw_json=1&limit=40&sort=new"))
+    (should (equal (reddigg-ui--user-path "spez" 'comments 'top 'year "t1_x")
+                   "/user/spez/comments.json?raw_json=1&limit=40&sort=top&t=year&after=t1_x"))))
+
+(ert-deftest reddigg-ui-tests-list-path-branches-on-the-user ()
+  "The same listing code builds a sub's path or a user's."
+  (reddigg-ui-tests--require)
+  (let ((reddigg-ui-limit 40))
+    (with-temp-buffer
+      (setq reddigg-ui--user "spez" reddigg-ui--tab 'comments)
+      (should (equal (reddigg-ui--list-path "emacs" 'hot 'week nil)
+                     "/user/spez/comments.json?raw_json=1&limit=40")))
+    (with-temp-buffer
+      (setq reddigg-ui--user nil)
+      (should (equal (reddigg-ui--list-path "emacs" 'top 'year nil)
+                     "/r/emacs/top.json?raw_json=1&limit=40&t=year")))))
+
+(ert-deftest reddigg-ui-tests-comment-p ()
+  "A t1 has a body and no title; a profile post looks like any other t3."
+  (reddigg-ui-tests--require)
+  (should (reddigg-ui--comment-p (reddigg-ui-tests--ht "body" "hi" "author" "x")))
+  (should (reddigg-ui--comment-p (reddigg-ui-tests--ht "link_title" "L" "id" "c1")))
+  (should-not (reddigg-ui--comment-p (reddigg-ui-tests--ht "title" "t" "body" "b")))
+  (should-not (reddigg-ui--comment-p nil)))
+
+(ert-deftest reddigg-ui-tests-author-button-makes-a-link ()
+  (reddigg-ui-tests--require)
+  (let ((b (reddigg-ui--author-button "bob")))
+    (should (equal b "u/bob"))
+    (should (equal (get-text-property 0 'reddigg-ui-author-name b) "bob"))
+    (should (keymapp (get-text-property 0 'keymap b))))
+  (let ((d (reddigg-ui--author-button "[deleted]")))
+    (should (equal d "u/[deleted]"))
+    (should-not (get-text-property 0 'keymap d)))
+  (should-not (reddigg-ui--author-button nil)))
+
+(ert-deftest reddigg-ui-tests-permalink-and-author-at-point ()
+  "On a comment the link is that comment's, elsewhere the post's."
+  (reddigg-ui-tests--require)
+  (with-temp-buffer
+    (reddigg-ui-post-mode)
+    (setq buffer-read-only nil)
+    (setq reddigg-ui--post (reddigg-ui-tests--ht "permalink" "/r/x/comments/1/a/"
+                                                  "author" "alice"))
+    (insert "the post body\n")
+    (let ((b (point)))
+      (insert "u/bob 2h\n")
+      (reddigg-ui--mark-item b (point) 'reddigg-ui-cid "c1"
+                             'reddigg-ui-cdata
+                             (reddigg-ui-tests--ht "permalink" "/r/x/comments/1/a/c1/"
+                                                   "author" "bob"))
+      (insert "a comment\n"))
+    (goto-char (point-max))
+    (forward-line -1)
+    (should (equal (reddigg-ui--permalink-at-point) "/r/x/comments/1/a/c1/"))
+    (should (equal (reddigg-ui--author-at-point) "bob"))
+    (goto-char (point-min))
+    (should (equal (reddigg-ui--permalink-at-point) "/r/x/comments/1/a/"))
+    (should (equal (reddigg-ui--author-at-point) "alice"))))
+
+(ert-deftest reddigg-ui-tests-insert-comment-row ()
+  "A comment row is its body's first line, the author and the thread."
+  (reddigg-ui-tests--require)
+  (with-temp-buffer
+    (reddigg-ui-user-mode)
+    (setq buffer-read-only nil)
+    (let ((thing (reddigg-ui-tests--ht
+                  "id" "c1" "author" "bob" "score" 3
+                  "body" "line one\nline two"
+                  "permalink" "/r/x/comments/1/a/c1/"
+                  "link_title" "the thread" "subreddit" "emacs"
+                  "created_utc" (- (float-time) 3600))))
+      (reddigg-ui--insert-comment-row thing nil)
+      (should (eq (get-text-property (point-min) 'reddigg-ui-comment) thing))
+      (should (string-match-p "line one" (buffer-string)))
+      (should-not (string-match-p "line two" (buffer-string)))
+      (should (string-match-p "u/bob" (buffer-string)))
+      (should (string-match-p "the thread" (buffer-string)))
+      (should (string-match-p "r/emacs" (buffer-string))))))
+
+;;;; saving
+
+(ert-deftest reddigg-ui-tests-video-url-prefers-dash ()
+  "The DASH manifest carries sound and is what answers 200; HLS is 403."
+  (reddigg-ui-tests--require)
+  (let ((post (reddigg-ui-tests--ht
+               "id" "v1" "is_self" nil "post_hint" "rich:video" "url" "https://v.redd.it/x"
+               "secure_media"
+               (reddigg-ui-tests--ht
+                "reddit_video"
+                (reddigg-ui-tests--ht "dash_url" "https://v.redd.it/x/DASHPlaylist.mpd"
+                                      "hls_url" "https://v.redd.it/x/HLSPlaylist.m3u8"
+                                      "fallback_url" "https://v.redd.it/x/CMAF_720.mp4")))))
+    (should (equal (reddigg-ui--video-url post) "https://v.redd.it/x/DASHPlaylist.mpd")))
+  ;; a youtube link is played as it is
+  (should (equal (reddigg-ui--video-url
+                  (reddigg-ui-tests--ht "id" "v2" "post_hint" "rich:video"
+                                        "url" "https://www.youtube.com/watch?v=x"))
+                 "https://www.youtube.com/watch?v=x")))
+
+(ert-deftest reddigg-ui-tests-save-ext ()
+  (reddigg-ui-tests--require)
+  (should (equal (reddigg-ui--save-ext "https://i.redd.it/a.jpg" "jpg") "jpg"))
+  (should (equal (reddigg-ui--save-ext "https://preview.redd.it/a.png?width=640&s=x" "jpg")
+                 "png"))
+  (should (equal (reddigg-ui--save-ext "https://preview.redd.it/a.jpeg" "jpg") "jpg"))
+  (should (equal (reddigg-ui--save-ext "https://v.redd.it/x/DASH_720.mp4?source=fallback"
+                                       "mp4")
+                 "mp4"))
+  (should (equal (reddigg-ui--save-ext "https://www.reddit.com/r/x" "jpg") "jpg"))
+  (should (equal (reddigg-ui--save-ext nil "jpg") "jpg")))
+
+(ert-deftest reddigg-ui-tests-save-name ()
+  "A title is made safe, kept short, and told apart by the post id."
+  (reddigg-ui-tests--require)
+  (let ((post (reddigg-ui-tests--ht "id" "abc1" "title" "A/B: the \"best\"?")))
+    (should (equal (reddigg-ui--save-name post nil "jpg") "A B the best [abc1].jpg"))
+    (should (equal (reddigg-ui--save-name post 2 "png") "A B the best [abc1]-2.png")))
+  (should (equal (reddigg-ui--save-name
+                  (reddigg-ui-tests--ht "id" "c9" "link_title" "a comment") nil "jpg")
+                 "a comment [c9].jpg"))
+  (let* ((long (make-string 200 ?x))
+         (name (reddigg-ui--save-name (reddigg-ui-tests--ht "id" "z" "title" long) nil "jpg")))
+    (should (<= (length name) 80))
+    (should (string-suffix-p " [z].jpg" name)))
+  (should (equal (reddigg-ui--save-name (reddigg-ui-tests--ht "id" "n" "title" "   ") nil "jpg")
+                 "reddit [n].jpg")))
+
+(ert-deftest reddigg-ui-tests-save-takes-the-original ()
+  "Saving a picture on screen saves the file behind the preview."
+  (reddigg-ui-tests--require)
+  (let* ((post (reddigg-ui-tests--post "s1" "https://i.redd.it/s1.jpg"
+                                       (list (reddigg-ui-tests--res 1080))))
+         (shown (car (reddigg-ui--post-image-urls post))))
+    (should (equal shown "https://preview.redd.it/x.png?width=1080"))
+    (should (equal (reddigg-ui--original post shown) "https://i.redd.it/s1.jpg"))
+    ;; a URL the post does not own has no original: it is what it is
+    (should (equal (reddigg-ui--original post "https://i.imgur.com/z.png")
+                   "https://i.imgur.com/z.png"))))
 
 (provide 'reddigg-ui-tests)
 ;;; reddigg-ui-tests.el ends here
