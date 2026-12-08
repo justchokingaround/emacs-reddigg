@@ -90,6 +90,7 @@
 (declare-function reddigg-ui--same-post-p "reddigg-ui" (a b))
 (declare-function reddigg-ui-image-mode "reddigg-ui" ())
 (declare-function reddigg-ui-list-mode "reddigg-ui" ())
+(declare-function reddigg-ui-peek-image "reddigg-ui" ())
 (declare-function reddigg-ui-peek-mode "reddigg-ui" ())
 (declare-function reddigg-ui-post-mode "reddigg-ui" ())
 (declare-function reddigg-ui-save-image "reddigg-ui" (&optional every))
@@ -499,10 +500,13 @@ post's own picture; a link that is not an image means none of them."
 (ert-deftest reddigg-ui-tests-key-shows-the-displaced-key ()
   "The header line reads the key off the map, not a label written once."
   (reddigg-ui-tests--require)
-  (let ((reddigg-ui-motion-keys reddigg-ui-tests-motions))
+  (let ((reddigg-ui-motion-keys (cons '("i" . mark-word) reddigg-ui-tests-motions)))
     (with-temp-buffer
       (reddigg-ui-list-mode)
-      (should (equal (reddigg-ui--key #'reddigg-ui-save-image "s") "M-s")))
+      (should (equal (reddigg-ui--key #'reddigg-ui-save-image "s") "M-s"))
+      (should (eq (reddigg-ui-tests--binding "i") 'mark-word))
+      (should (eq (reddigg-ui-tests--binding "M-i") 'reddigg-ui-peek-image))
+      (should (equal (reddigg-ui--key #'reddigg-ui-peek-image "i") "M-i")))
     (with-temp-buffer
       (reddigg-ui-post-mode)
       (should (equal (reddigg-ui--key #'reddigg-ui-save-image "s") "S"))
